@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -7,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
 import time
@@ -78,6 +80,41 @@ def stable_member(member):
     return member
 
 
+def stage_file(source, target):
+    """metadata 独立复制供修复；正文仅在同任务、本机文件系统内只读复用，不能被修复逻辑改写。"""
+    source, target = Path(source), Path(target)
+    if not stat.S_ISREG(source.lstat().st_mode):
+        raise ValueError("Staging only accepts regular merged files")
+    if source.name == "metadata.json":
+        return shutil.copy2(source, target)
+    try:
+        os.link(source, target, follow_symlinks=False)
+        return str(target)
+    except OSError as error:
+        # 不支持硬链接的文件系统仍按字节复制；权限/路径冲突等其他错误不能被吞掉。
+        if error.errno not in (errno.EXDEV, errno.EOPNOTSUPP):
+            raise
+        return shutil.copy2(source, target)
+
+
+def stage_workspace(source, target):
+    """创建私有目录树并拒绝所有来源链接；响应文件改名只改变 staging 目录项，原 merge 保持不变。"""
+    source, target = Path(source), Path(target)
+    target.mkdir(parents=True, exist_ok=True)
+    with os.scandir(source) as entries:
+        for entry in entries:
+            if entry.is_symlink():
+                raise ValueError("Merged workspace links are not allowed")
+            destination = target / entry.name
+            if entry.is_dir(follow_symlinks=False):
+                stage_workspace(Path(entry.path), destination)
+            elif entry.is_file(follow_symlinks=False):
+                stage_file(Path(entry.path), destination)
+            else:
+                raise ValueError("Unsupported merged workspace member")
+    shutil.copystat(source, target)
+
+
 def repair(source, target, delivery_date, entity_code, max_bytes, output_name, original_name, manifest_path,
            merge_manifest_path=None, gzip_level=9):
     """同一任务只允许一个 repair 操作其 staging 和最终包，等待旧进程退出后才能清理残留。"""
@@ -123,7 +160,7 @@ def repair_locked(source, target, delivery_date, entity_code, max_bytes, output_
     try:
         # 分段计时用于定位真实 IO/CPU 瓶颈，不改变修复和原子发布语义。
         stage_started = time.perf_counter()
-        shutil.copytree(source, temp_dir, dirs_exist_ok=True)
+        stage_workspace(source, temp_dir)
         timings["copyWorkspaceSeconds"] = time.perf_counter() - stage_started
         mappings = []
         request_ids = set()

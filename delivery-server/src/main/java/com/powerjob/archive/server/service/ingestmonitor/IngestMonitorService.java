@@ -1,5 +1,6 @@
 package com.powerjob.archive.server.service.ingestmonitor;
 
+import com.powerjob.archive.server.service.notification.WeComWebhookClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -17,6 +18,7 @@ import java.util.Set;
 
 @Service
 public class IngestMonitorService {
+    public static final int SAMPLE_RETENTION_HOURS=24;
     private static final Logger log=LoggerFactory.getLogger(IngestMonitorService.class);
     private final MonitorStore store;
     private final OssSourceScanner scanner;
@@ -50,6 +52,8 @@ public class IngestMonitorService {
                 store.transaction(() -> reports.report(clock.instant(),successful,successful.size()==sources.size()));
                 flushNotification();
                 firstCycle=false;
+                int pruned=store.pruneSamples(clock.instant().minus(Duration.ofHours(SAMPLE_RETENTION_HOURS)));
+                if (pruned>0) log.debug("Expired ingest samples rolled up count={}",pruned);
             });
         } catch (Exception failure) { log.warn("Ingest monitor cycle failed code=MONITOR_FAILED"); }
     }
@@ -98,8 +102,8 @@ public class IngestMonitorService {
         }
         catch (Exception failure) {
             notices.retry(item,clock.instant());
-            int status=failure instanceof WeComNotifier.DeliveryFailure rejected ? rejected.httpStatus : 0;
-            int code=failure instanceof WeComNotifier.DeliveryFailure rejected ? rejected.businessCode : 0;
+            int status=failure instanceof WeComWebhookClient.DeliveryFailure rejected ? rejected.httpStatus() : 0;
+            Integer code=failure instanceof WeComWebhookClient.DeliveryFailure rejected ? rejected.businessCode() : null;
             log.warn("Ingest card deferred notificationId={} code=WEBHOOK_FAILED type={} httpStatus={} businessCode={}",
                     item.id(),failure.getClass().getSimpleName(),status,code);
         }
@@ -114,13 +118,13 @@ public class IngestMonitorService {
     }
 
     public List<Map<String,Object>> trend(long sourceId, int hours) {
-        if (sourceId<1 || hours<1 || hours>720) throw new IllegalArgumentException("sourceId must be positive and hours must be 1..720");
+        if (sourceId<1 || hours<1 || hours>SAMPLE_RETENTION_HOURS) throw new IllegalArgumentException("sourceId must be positive and hours must be 1..24");
         Instant now=clock.instant();
         return store.trend(sourceId,now.minus(Duration.ofHours(hours)),now);
     }
 
     public List<Map<String,Object>> changes(long sourceId, int hours, int limit) {
-        if (sourceId<1 || hours<1 || hours>720 || limit<1 || limit>200) throw new IllegalArgumentException("Invalid directory query");
+        if (sourceId<1 || hours<1 || hours>SAMPLE_RETENTION_HOURS || limit<1 || limit>200) throw new IllegalArgumentException("Invalid directory query");
         return store.changes(sourceId,clock.instant().minus(Duration.ofHours(hours)),limit);
     }
 }

@@ -33,14 +33,14 @@
           "vendorCode": "alibaba",
           "entityCode": "jun-2",
           "workers": [
-            {"workerGroup": "group1", "maxPackagesPerRound": 6000}
+            {"workerGroup": "group1", "maxPackagesPerRound": 100}
           ]
         },
         {
           "vendorCode": "alibaba",
           "entityCode": "jun",
           "workers": [
-            {"workerGroup": "group2", "maxPackagesPerRound": 100}
+            {"workerGroup": "group2", "maxPackagesPerRound": 6000}
           ]
         }
       ]
@@ -75,13 +75,24 @@
   "description": "创建真实 OSS 批次，随后由 archive-delivery 两次各消费 100 个预规划包并核验外部文件。",
   "targets": [
     {
-      "targetCount": 100,
+      "targetCount": 50,
       "vendorCode": "alibaba",
       "entityCode": "jun-2",
       "accountName": "root",
       "workerGroup": "group1",
       "host": "ftp-june",
       "hostRoot": "/srv/maas-sftp/maasData/archive/june-2",
+      "port": 21,
+      "rootPath": "/"
+    },
+    {
+      "targetCount": 50,
+      "vendorCode": "alibaba",
+      "entityCode": "jun",
+      "accountName": "root",
+      "workerGroup": "group2",
+      "host": "replace-ftp-host",
+      "hostRoot": "/srv/maas-sftp/maasData/archive/june",
       "port": 21,
       "rootPath": "/"
     }
@@ -102,3 +113,5 @@
 - 是否完整下载真实 OSS 原始包并按 SHA 维护 source_data.unique_key。
 - 是否按每台机器 maxPackagesPerRound 轮询规划全部 delivery_batch 包。
 - 两次交付是否消费不同包名，原始文件数、任务数、批次数和状态是否一致。
+
+本次 FTP 约束：每台 FTP 当日各自从 1 跨提交累计（不是两台共享序列），单台所有目录实际文件及在途最多 6000；包来源不重复。保留原始顺序和包边界，仅经已排空校验后的运维入口调整未领取包归属。编号修正逐包真实 GET/SHA，历史 Pipeline 和节点结果不改。

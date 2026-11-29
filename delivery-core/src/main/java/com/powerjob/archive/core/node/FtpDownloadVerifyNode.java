@@ -73,7 +73,7 @@ public class FtpDownloadVerifyNode implements NodeHandler {
         Path ossCopy = NodeSupport.ossVerifiedPath(context, properties.getWorkRoot());
         // 下载文件按 delivery、日期和实体隔离，并保留任务级唯一包名。
         Path download = Path.of(properties.getFtpVerificationRoot(), Long.toString(context.task().deliveryId()),
-                context.task().deliveryDate().toString(), "entity-" + context.task().deliveryEntityId(), context.task().newFileName());
+                context.task().deliveryDate().toString(), "entity-" + context.task().deliveryEntityId(), context.task().ftpFileName());
         // 密码只写入 stdin JSON，不进入命令行、日志或 locator。
         ObjectNode request = mapper.createObjectNode();
         request.put("host", host).put("port", port).put("username", context.entity().accountName())
@@ -81,7 +81,6 @@ public class FtpDownloadVerifyNode implements NodeHandler {
                 .put("remotePath", relative).put("sourcePath", ossCopy.toAbsolutePath().toString())
                 .put("downloadPath", download.toAbsolutePath().toString())
                 .put("expectedSize", context.task().sizeBytes()).put("expectedSha256", expectedSha)
-                .put("cleanupOtherDeliveryDates", config.cleanupOtherDeliveryDates())
                 .put("deliveryDate", context.task().deliveryDate().toString())
                 .put("retentionRoot", Path.of(properties.getFtpVerificationRoot(), ".retention").toString());
         // 开始日志只记录连接位置、业务血缘和预期文件事实。
@@ -95,6 +94,14 @@ public class FtpDownloadVerifyNode implements NodeHandler {
         ObjectNode input = mapper.createObjectNode().put("schemaVersion", 1).put("nodeId", context.node().id())
                 .put("scriptPath", configs.script(context.node()))
                 .put("localPath", ossCopy.toAbsolutePath().toString()).put("deliveryEntityId", context.task().deliveryEntityId());
+        // 容量和下载窗口属于可等待事实。保留当前节点及文件，等待不消耗错误重试次数。
+        String status = result.path("status").asText();
+        if ("CAPACITY_WAIT".equals(status) || "DOWNLOAD_WINDOW_WAIT".equals(status)) {
+            long delay = "CAPACITY_WAIT".equals(status) ? 60
+                    : Math.max(1, Math.min(18_000, result.path("retryAfterSeconds").asLong(60)));
+            return NodeResult.waiting(context.node().id(),input,mapper.createObjectNode()
+                    .put("schemaVersion",1).put("nodeId",context.node().id()).put("status",status),Duration.ofSeconds(delay));
+        }
         // 输出 locator 保留远端 URI 和本地下载文件的复核事实。
         ObjectNode output = mapper.createObjectNode().put("schemaVersion", 1).put("nodeId", context.node().id())
                 .put("uri", result.required("uri").asText()).put("downloadPath", result.required("downloadPath").asText())

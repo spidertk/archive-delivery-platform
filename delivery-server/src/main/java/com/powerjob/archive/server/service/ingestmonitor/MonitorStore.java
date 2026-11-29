@@ -70,7 +70,8 @@ public class MonitorStore {
         // 任一登记范围观察中断，整个逻辑渠道的未达标连续窗口重计；已通知窗口保留待报尾量。
         for (var scope : scopes()) {
             if (!scope.sourceIds().contains(sourceId)) continue;
-            jdbc.update("UPDATE ingest_source SET monitor_phase='IDLE',monitor_continuous_since=NULL WHERE source_id=? AND monitor_phase='OBSERVING'",scope.id());
+            jdbc.update("UPDATE ingest_source SET monitor_phase='IDLE',monitor_continuous_since=NULL,"+
+                    "monitor_pruned_pending_objects=0,monitor_pruned_pending_bytes=0 WHERE source_id=? AND monitor_phase='OBSERVING'",scope.id());
         }
     }
 
@@ -133,8 +134,62 @@ public class MonitorStore {
         jdbc.update("UPDATE ingest_source SET monitor_last_error_code='SCAN_FAILED',monitor_failed_at=? WHERE source_id=?",Timestamp.from(now),sourceId);
         breakContinuity(sourceId);
     }
+
+    int pruneSamples(Instant cutoff) {
+        // 和监控轮次共用互斥锁。一次最多删除一万行，同一语句保住累计、趋势起点与未报进数。
+        Map<Long,Long> owners=new LinkedHashMap<>();
+        scopes().forEach(scope -> scope.sourceIds().forEach(id -> owners.put(id,scope.id())));
+        return jdbc.queryForObject("""
+                WITH expired AS (
+                    SELECT record_id FROM ingest_monitor_record
+                    WHERE record_type='SAMPLE' AND observed_at<? ORDER BY observed_at,record_id LIMIT 10000
+                ), removed AS (
+                    DELETE FROM ingest_monitor_record r USING expired e
+                    WHERE r.record_type='SAMPLE' AND r.record_id=e.record_id
+                    RETURNING r.source_id,r.record_id,r.observed_at,r.directory,r.object_count,r.size_bytes,
+                              r.added_objects,r.added_bytes,r.changed_objects,r.changed_bytes,r.is_baseline
+                ), scan_totals AS MATERIALIZED (
+                    SELECT * FROM removed WHERE directory=''
+                ), rollup AS (
+                    SELECT DISTINCT ON (source_id) source_id,observed_at,object_count,size_bytes,
+                           min(observed_at) OVER (PARTITION BY source_id) AS first_observed_at,
+                           coalesce(sum(added_bytes+changed_bytes) FILTER(WHERE NOT is_baseline)
+                               OVER (PARTITION BY source_id),0) AS incoming_bytes
+                    FROM scan_totals ORDER BY source_id,observed_at DESC,record_id DESC
+                ), pending AS (
+                    SELECT s.source_id,sum(t.added_objects+t.changed_objects) AS objects,
+                           sum(t.added_bytes+t.changed_bytes) AS bytes
+                    FROM scan_totals t
+                    JOIN unnest(?::bigint[],?::bigint[]) AS scope(member_id,owner_id) ON scope.member_id=t.source_id
+                    JOIN ingest_source s ON s.source_id=scope.owner_id
+                    WHERE s.monitor_phase IN ('OBSERVING','ACTIVE')
+                      AND t.record_id>s.monitor_report_record_id AND NOT t.is_baseline
+                    GROUP BY s.source_id
+                ), saved AS (
+                    UPDATE ingest_source s
+                    SET monitor_pruned_since=least(s.monitor_pruned_since,r.first_observed_at),
+                        monitor_pruned_incoming_bytes=s.monitor_pruned_incoming_bytes+coalesce(r.incoming_bytes,0),
+                        monitor_pruned_observed_at=greatest(s.monitor_pruned_observed_at,r.observed_at),
+                        monitor_pruned_object_count=CASE WHEN r.observed_at IS NOT NULL
+                            AND (s.monitor_pruned_observed_at IS NULL OR r.observed_at>=s.monitor_pruned_observed_at)
+                            THEN r.object_count ELSE s.monitor_pruned_object_count END,
+                        monitor_pruned_size_bytes=CASE WHEN r.observed_at IS NOT NULL
+                            AND (s.monitor_pruned_observed_at IS NULL OR r.observed_at>=s.monitor_pruned_observed_at)
+                            THEN r.size_bytes ELSE s.monitor_pruned_size_bytes END,
+                        monitor_pruned_pending_objects=s.monitor_pruned_pending_objects+coalesce(p.objects,0),
+                        monitor_pruned_pending_bytes=s.monitor_pruned_pending_bytes+coalesce(p.bytes,0)
+                    FROM rollup r FULL JOIN pending p USING(source_id)
+                    WHERE s.source_id=coalesce(r.source_id,p.source_id)
+                    RETURNING s.source_id
+                )
+                SELECT count(*)::int FROM removed
+                """,Integer.class,Timestamp.from(cutoff),ids(owners.keySet()),ids(owners.values()));
+    }
+
     public void resetPendingWindow(long sourceId) {
-        jdbc.update("UPDATE ingest_source SET monitor_report_record_id=(SELECT coalesce(max(record_id),0) FROM ingest_monitor_record WHERE record_type='SAMPLE' AND source_id=?) WHERE source_id=?",sourceId,sourceId);
+        jdbc.update("UPDATE ingest_source SET monitor_report_record_id=greatest(monitor_report_record_id,"+
+                "(SELECT max(record_id) FROM ingest_monitor_record WHERE record_type='SAMPLE' AND source_id=?)),"+
+                "monitor_pruned_pending_objects=0,monitor_pruned_pending_bytes=0 WHERE source_id=?",sourceId,sourceId);
     }
 
     public List<Map<String,Object>> status() {
@@ -154,12 +209,15 @@ public class MonitorStore {
     }
 
     public List<Map<String,Object>> trend(long sourceId,Instant from,Instant until) {
-        // 每小时总量携带各范围此前最后快照，避免同一渠道的扫描跨整点时少算一个范围。
+        // 旧采样清理后，仍可用已归并的最后存量补齐各范围在窗口起点的事实。
         String ids=ids(sourceIds(sourceId));
         String sql="WITH hours AS (SELECT DISTINCT date_trunc('hour',observed_at) AS hour FROM ingest_monitor_record WHERE record_type='SAMPLE' AND source_id=ANY(?::bigint[]) AND directory='' AND observed_at>=? AND observed_at<=?) "+
-                "SELECT h.hour,sum(coalesce(last.object_count,0)) AS \"objectCount\",sum(coalesce(last.size_bytes,0)) AS \"sizeBytes\","+
+                "SELECT h.hour,sum(coalesce(last.object_count,CASE WHEN i.monitor_pruned_observed_at<=bounds.hour_end THEN i.monitor_pruned_object_count END,0)) AS \"objectCount\","+
+                "sum(coalesce(last.size_bytes,CASE WHEN i.monitor_pruned_observed_at<=bounds.hour_end THEN i.monitor_pruned_size_bytes END,0)) AS \"sizeBytes\","+
                 "sum(d.added_objects) AS \"addedObjects\",sum(d.added_bytes) AS \"addedBytes\",sum(d.changed_objects) AS \"changedObjects\",sum(d.changed_bytes) AS \"changedBytes\",sum(d.removed_objects) AS \"removedObjects\",sum(d.removed_bytes) AS \"removedBytes\" "+
-                "FROM hours h CROSS JOIN unnest(?::bigint[]) s(source_id) LEFT JOIN LATERAL (SELECT object_count,size_bytes FROM ingest_monitor_record x WHERE x.record_type='SAMPLE' AND x.source_id=s.source_id AND x.directory='' AND x.observed_at<=least(?,h.hour+interval '1 hour'-interval '1 microsecond') ORDER BY observed_at DESC,record_id DESC LIMIT 1) last ON true "+
+                "FROM hours h CROSS JOIN unnest(?::bigint[]) s(source_id) JOIN ingest_source i USING(source_id) "+
+                "CROSS JOIN LATERAL (SELECT least(?::timestamptz,h.hour+interval '1 hour'-interval '1 microsecond') AS hour_end) bounds "+
+                "LEFT JOIN LATERAL (SELECT object_count,size_bytes FROM ingest_monitor_record x WHERE x.record_type='SAMPLE' AND x.source_id=s.source_id AND x.directory='' AND x.observed_at<=bounds.hour_end ORDER BY observed_at DESC,record_id DESC LIMIT 1) last ON true "+
                 "CROSS JOIN LATERAL (SELECT coalesce(sum(added_objects),0) AS added_objects,coalesce(sum(added_bytes),0) AS added_bytes,coalesce(sum(changed_objects),0) AS changed_objects,coalesce(sum(changed_bytes),0) AS changed_bytes,coalesce(sum(removed_objects),0) AS removed_objects,coalesce(sum(removed_bytes),0) AS removed_bytes "+
                 "FROM ingest_monitor_record x WHERE x.record_type='SAMPLE' AND x.source_id=s.source_id AND x.directory='' AND NOT is_baseline AND x.observed_at>=greatest(?,h.hour) AND x.observed_at<=? AND x.observed_at<h.hour+interval '1 hour') d GROUP BY h.hour ORDER BY h.hour";
         return publicRows(jdbc.queryForList(sql,ids,Timestamp.from(from),Timestamp.from(until),ids,Timestamp.from(until),Timestamp.from(from),Timestamp.from(until)));

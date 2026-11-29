@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -33,15 +34,41 @@ def cpu():
     return {'total': sum(ticks), 'idle': ticks[3], 'iowait': ticks[4]}
 
 
+def volume_sample(work, ftp):
+    """从实际目录采样文件系统和块设备累计值，同盘时只统计一次设备 I/O。"""
+    paths = {'work': work, 'ftp': ftp}
+    devices = {name: path.stat().st_dev for name, path in paths.items()}
+    keys = {name: f'{os.major(device)}:{os.minor(device)}' for name, device in devices.items()}
+    block_io = {}
+    for line in pathlib.Path('/proc/diskstats').read_text().splitlines():
+        fields = line.split()
+        if len(fields) < 14:
+            continue
+        key = f'{fields[0]}:{fields[1]}'
+        if key in keys.values():
+            block_io[key] = {'name': fields[2], 'reads': int(fields[3]), 'readMillis': int(fields[6]),
+                             'writes': int(fields[7]), 'writeMillis': int(fields[10]), 'inFlight': int(fields[11]),
+                             'busyMillis': int(fields[12]), 'weightedMillis': int(fields[13])}
+    return {'sharedFilesystem': devices['work'] == devices['ftp'], 'blockIo': block_io,
+            'volumes': {name: {'device': keys[name], **shutil.disk_usage(path)._asdict()}
+                        for name, path in paths.items()}}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True)
     parser.add_argument('--db-user', default='archive')
     parser.add_argument('--duration', type=int, default=21600)
     parser.add_argument('--interval', type=int, default=15)
+    parser.add_argument('--host-only', action='store_true', help='Observe a Worker-only host without a local database or API')
+    parser.add_argument('--work-path', type=pathlib.Path)
+    parser.add_argument('--ftp-path', type=pathlib.Path)
     args = parser.parse_args()
     if not 5 <= args.interval <= 300 or not 1 <= args.duration <= 86400:
         parser.error('interval must be 5..300 seconds and duration 1..86400 seconds')
+    if bool(args.work_path) != bool(args.ftp_path) or (
+            args.work_path and not all(path.is_dir() for path in (args.work_path, args.ftp_path))):
+        parser.error('Volume comparison needs existing work and FTP directories')
     compose = ['docker', 'compose', '-f', 'deploy/docker-compose.production.yml', '--env-file', 'deploy/.env']
     query = """SET search_path TO archive_delivery;
 SELECT json_build_object(
@@ -61,13 +88,18 @@ SELECT json_build_object(
             sample = {'at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'memory': memory(), 'cpu': cpu(),
                       'disk': shutil.disk_usage('/')._asdict(), 'load': pathlib.Path('/proc/loadavg').read_text().strip()}
             try:
-                facts = command(compose + ['exec', '-T', 'postgres', 'psql', '-U', args.db_user, '-d',
-                                          'archive_delivery', '-Atq', '-c', query])
-                sample['database'] = json.loads(facts)
+                if args.work_path:
+                    sample['deliveryStorage'] = volume_sample(args.work_path, args.ftp_path)
+                # 扩展 Worker 机只记录本机资源；中心数据库事实由主机观察器采集，避免部署额外服务。
+                if not args.host_only:
+                    facts = command(compose + ['exec', '-T', 'postgres', 'psql', '-U', args.db_user, '-d',
+                                              'archive_delivery', '-Atq', '-c', query])
+                    sample['database'] = json.loads(facts)
                 sample['containers'] = [json.loads(line) for line in command(
                     ['docker', 'stats', '--no-stream', '--format', '{{json .}}']).splitlines()]
-                sample['lifecycle'] = json.loads(command(['docker', 'inspect', '--format',
-                    '{{json .State}}', command(compose + ['ps', '-q', 'archive-server']).strip()]))
+                if not args.host_only:
+                    sample['lifecycle'] = json.loads(command(['docker', 'inspect', '--format',
+                        '{{json .State}}', command(compose + ['ps', '-q', 'archive-server']).strip()]))
             except Exception as error:
                 sample['observationError'] = type(error).__name__
             output.write(json.dumps(sample, ensure_ascii=False) + '\n')

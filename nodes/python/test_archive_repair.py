@@ -1,4 +1,6 @@
 import fcntl
+import errno
+import importlib
 import gzip
 import io
 import json
@@ -7,6 +9,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import time
 from pathlib import Path
 
@@ -22,6 +25,77 @@ class ArchiveRepairTest(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_staging_payload_links_preserve_original_metadata_and_response_name(self):
+        # 元数据必须独立写入，正文改名只能影响私有目录项，不能更改 merge 的内容或命名。
+        with mock.patch.object(sys, 'path', [str(SCRIPT.parent), *sys.path]):
+            module = importlib.import_module('archive_repair')
+        source = self.root/'workspace'
+        request = source/'original-folder'
+        request.mkdir(parents=True)
+        metadata = {'requestId':'original-id','requestMode':'STREAM','requestTime':'2026-11-14T01:02:03Z'}
+        (request/'metadata.json').write_text(json.dumps(metadata))
+        (request/'biz_request.json').write_text('{}')
+        (request/'biz_response.json').write_bytes(b'original response bytes')
+        target = self.root/'private-stage'
+        module.stage_workspace(source, target)
+        staged = target/'original-folder'
+        self.assertNotEqual((request/'metadata.json').stat().st_ino, (staged/'metadata.json').stat().st_ino)
+        self.assertEqual((request/'biz_response.json').stat().st_ino, (staged/'biz_response.json').stat().st_ino)
+        module.fix_request(staged, 'jun')
+        self.assertEqual(metadata, json.loads((request/'metadata.json').read_text()))
+        self.assertEqual(b'original response bytes', (request/'biz_response.json').read_bytes())
+        self.assertFalse((request/'biz_stream_response.jsonl').exists())
+        self.assertEqual(b'original response bytes', (staged/'biz_stream_response.jsonl').read_bytes())
+
+    def test_cross_filesystem_staging_copies_bytes_but_other_link_errors_fail(self):
+        # 仅跨文件系统或不支持硬链接才回退复制，路径冲突不得静默覆盖。
+        with mock.patch.object(sys, 'path', [str(SCRIPT.parent), *sys.path]):
+            module = importlib.import_module('archive_repair')
+        source = self.root/'biz_response.json'
+        source.write_bytes(b'preserve exact response')
+        target = self.root/'copied.json'
+        with mock.patch.object(module.os, 'link', side_effect=OSError(errno.EXDEV, 'cross filesystem')):
+            module.stage_file(source, target)
+        self.assertEqual(source.read_bytes(), target.read_bytes())
+        self.assertNotEqual(source.stat().st_ino, target.stat().st_ino)
+        with mock.patch.object(module.os, 'link', side_effect=FileExistsError(errno.EEXIST, 'exists')):
+            with self.assertRaises(FileExistsError): module.stage_file(source, target)
+
+    def test_staging_rejects_nested_symlinks_without_reading_or_modifying_the_target(self):
+        # 即使合并目录意外受污染，staging 也不能沿链接读取或改写目录外的文件。
+        with mock.patch.object(sys, 'path', [str(SCRIPT.parent), *sys.path]):
+            module = importlib.import_module('archive_repair')
+        source = self.root/'linked-workspace'
+        request = source/'request'
+        request.mkdir(parents=True)
+        outside = self.root/'outside.json'
+        outside.write_text('preserve outside file')
+        (request/'metadata.json').symlink_to(outside)
+        with self.assertRaises(ValueError): module.stage_workspace(source, self.root/'linked-stage')
+        self.assertEqual('preserve outside file', outside.read_text())
+
+    def test_link_staging_produces_the_same_archive_bytes_as_private_full_copy(self):
+        # 比较完整产物而非实现细节，验证正文复用不改变 TAR 成员类型、元数据和最终 SHA。
+        import shutil
+        with mock.patch.object(sys, 'path', [str(SCRIPT.parent), *sys.path]):
+            module = importlib.import_module('archive_repair')
+        source = self.make_source('staging-equivalence.tar.gz', [('independent-directory', {
+            'requestId':'source-uuid-id','requestMode':'STREAM','requestTime':'2026-11-14T01:02:03Z'}, 'biz_response.json')])
+        merged = self.merge_sources([source])
+        workspace = Path(merged['workspacePath'])
+        before = {str(p.relative_to(workspace)):p.read_bytes() for p in workspace.rglob('*') if p.is_file()}
+        def run(name):
+            target = self.root/name
+            return module.repair(workspace,target,'2026-11-26','jun',10*1024*1024,'batch_0000001.tar.gz',
+                                 source.name,target/'manifest.json',workspace.parent/'merge-result.json',5)
+        with mock.patch.object(module, 'stage_workspace', side_effect=lambda a,b:shutil.copytree(a,b,dirs_exist_ok=True)):
+            full = run('full-copy')
+        linked = run('link-copy')
+        self.assertEqual(full['artifacts'][0]['sha256'], linked['artifacts'][0]['sha256'])
+        self.assertEqual(before, {str(p.relative_to(workspace)):p.read_bytes() for p in workspace.rglob('*') if p.is_file()})
+        with tarfile.open(linked['artifactPath'],'r:gz') as archive:
+            self.assertFalse(any(member.islnk() or member.issym() for member in archive))
 
     def run_script(self, *args, expected=0, script=SCRIPT, marker="REPAIR_RESULT "):
         result = subprocess.run([sys.executable, str(script), *map(str, args)], capture_output=True, text=True)

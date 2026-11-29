@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.LongAdder;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -124,6 +125,7 @@ class RealExternalVerificationTest {
 
     @Test void verifyRealDelivery() throws Exception {
         assumeTrue("true".equals(System.getenv("ARCHIVE_REAL_E2E")), "Explicit real OSS/FTP verification only");
+        long verifyStarted = System.nanoTime();
         long deliveryId = Long.parseLong(required("ARCHIVE_VERIFY_DELIVERY_ID"));
         JdbcTemplate jdbc = jdbc();
         assertEquals("DELIVERED", jdbc.queryForObject("SELECT status FROM delivery_submit WHERE delivery_id=?", String.class, deliveryId));
@@ -136,7 +138,7 @@ class RealExternalVerificationTest {
         OssNodeConfig sourceConfig = config(batchPipeline, "oss.download", true);
         OssNodeConfig targetConfig = config(deliveryPipeline, "oss.upload", false);
         var ftpConfig = configs.ftp(deliveryPipeline.nodes().stream().filter(node -> node.type().equals("ftp.download-verify")).findFirst().orElseThrow());
-        List<Map<String, Object>> tasks = jdbc.queryForList("SELECT t.task_id,t.delivery_entity_id,t.entity_code,t.delivery_date,t.new_file_name," +
+        List<Map<String, Object>> tasks = jdbc.queryForList("SELECT t.task_id,t.delivery_entity_id,t.entity_code,t.delivery_date,t.new_file_name,t.ftp_file_name," +
                 "t.size_bytes,t.artifacts::text AS artifacts,e.account_name,e.endpoint_locator::text AS endpoint_locator " +
                 "FROM delivery_task t JOIN delivery_entity e ON e.delivery_entity_id=t.delivery_entity_id " +
                 "WHERE t.delivery_id=? AND t.execution_status NOT IN('EXPIRED','CANCELLED') ORDER BY t.new_file_name", deliveryId);
@@ -144,10 +146,13 @@ class RealExternalVerificationTest {
         assertEquals(tasks.size(), tasks.stream().map(task -> task.get("new_file_name").toString()).distinct().count());
         var totalSources = new java.util.concurrent.atomic.AtomicInteger();
         var assignedUris = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+        // 记录并行任务的实际 GET 时长之和，和整次验收墙钟分开。日志仅含数值，保留原有验收断言。
+        LongAdder sourceGet = new LongAdder(), targetGet = new LongAdder(), ftpGet = new LongAdder();
         tasks.parallelStream().forEach(task -> {
             try {
                 long taskId = ((Number) task.get("task_id")).longValue();
                 String newFileName = task.get("new_file_name").toString();
+                String ftpFileName = task.get("ftp_file_name").toString();
                 assertEquals("SUCCEEDED", jdbc.queryForObject("SELECT execution_status FROM delivery_task WHERE task_id=?", String.class, taskId));
                 long sourceTaskId = jdbc.queryForObject("SELECT COALESCE((SELECT (payload->>'oldTaskId')::bigint FROM delivery_event " +
                         "WHERE delivery_id=? AND event_type='TASK_REGENERATED' AND (payload->>'newTaskId')::bigint=?),?)",
@@ -179,7 +184,9 @@ class RealExternalVerificationTest {
                     sourceBytes += source.required("sizeBytes").asLong();
                     URI sourceUri = URI.create(source.required("uri").asText());
                     assertTrue(assignedUris.add(sourceUri.toString()), "Source OSS URI delivered twice: " + sourceUri);
+                    long sourceStarted = System.nanoTime();
                     verifySourceBytes(sourceConfig, sourceUri, source.required("sizeBytes").asLong(), source.required("sha256").asText());
+                    sourceGet.add(System.nanoTime() - sourceStarted);
                 }
                 assertTrue(sourceBytes > 0 && sourceBytes <= maxBytes);
                 JsonNode mergeOutput = output(jdbc, sourceTaskId, "package.merge");
@@ -189,21 +196,30 @@ class RealExternalVerificationTest {
 
                 JsonNode targetOutput = output(jdbc, taskId, "oss.upload");
                 URI targetUri = URI.create(targetOutput.required("uri").asText());
+                // 新版本的真实 OSS 对象必须沿用 FTP 日序号，回验仍使用实际对象 URI 和字节事实。
+                if (targetConfig.useFtpFileName()) {
+                    assertEquals(ftpFileName, Path.of(targetUri.getPath()).getFileName().toString());
+                }
                 assertEquals(expectedSha, targetOutput.required("sha256").asText());
                 Path targetFile = temp.resolve("target-" + taskId + ".tar.gz");
+                long targetStarted = System.nanoTime();
                 transfers.download(targetConfig, targetUri.getHost(), targetUri.getPath().replaceFirst("^/", ""), targetFile, expectedSize, expectedSha);
+                targetGet.add(System.nanoTime() - targetStarted);
                 JsonNode ftpOutput = output(jdbc, taskId, "ftp.download-verify");
                 assertEquals(expectedSha, ftpOutput.required("sha256").asText());
                 assertEquals(expectedSize, ftpOutput.required("sizeBytes").asLong());
                 JsonNode endpoint = mapper.readTree(task.get("endpoint_locator").toString());
                 String remotePath = URI.create(ftpOutput.required("uri").asText()).getPath();
+                assertEquals(ftpFileName, Path.of(remotePath).getFileName().toString());
                 String rootPath = endpoint.path("rootPath").asText("/");
                 if (!"/".equals(rootPath) && remotePath.startsWith(rootPath)) remotePath = remotePath.substring(rootPath.length());
                 remotePath = remotePath.replaceFirst("^/", "");
-                Path independentDownload = temp.resolve("ftp-" + taskId).resolve(newFileName);
+                Path independentDownload = temp.resolve("ftp-" + taskId).resolve(ftpFileName);
+                long ftpStarted = System.nanoTime();
                 ftpTransfer(endpoint, task.get("account_name").toString(), ftpConfig.passwordFor(task.get("account_name").toString()),
                         remotePath, targetFile, independentDownload, expectedSize, expectedSha);
-                assertFalse(Files.exists(independentDownload.resolveSibling(newFileName + ".partial")));
+                ftpGet.add(System.nanoTime() - ftpStarted);
+                assertFalse(Files.exists(independentDownload.resolveSibling(ftpFileName + ".partial")));
                 Files.deleteIfExists(targetFile);
                 Files.deleteIfExists(independentDownload);
                 System.out.println("REAL VERIFIED deliveryId=" + deliveryId + " taskId=" + taskId + " sources=" + sourceCount
@@ -213,6 +229,10 @@ class RealExternalVerificationTest {
             }
         });
         assertEquals(totalSources.get(), assignedUris.size(), "Every original OSS URI must be assigned exactly once");
+        System.out.printf("REAL VERIFY TIMING deliveryId=%d wallMillis=%d sourceGetSumMillis=%d targetGetSumMillis=%d ftpGetSumMillis=%d%n",
+                deliveryId, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - verifyStarted),
+                TimeUnit.NANOSECONDS.toMillis(sourceGet.sum()), TimeUnit.NANOSECONDS.toMillis(targetGet.sum()),
+                TimeUnit.NANOSECONDS.toMillis(ftpGet.sum()));
         System.out.println("REAL E2E PASSED deliveryId=" + deliveryId + " tasks=" + tasks.size() + " sources=" + totalSources
                 + " maxPackageBytes=" + maxBytes);
     }
@@ -301,8 +321,8 @@ class RealExternalVerificationTest {
                 .put("username", account).put("password", password).put("rootPath", endpoint.path("rootPath").asText("/"))
                 .put("remotePath", remotePath).put("sourcePath", source.toString()).put("downloadPath", download.toString())
                 .put("expectedSize", size).put("expectedSha256", sha)
-                // 独立验收只读已有 FTP 文件，不执行日期保留清理。
-                .put("cleanupOtherDeliveryDates", false).put("deliveryDate", "")
+                // 独立读取原任务的实际 FTP 路径，不分配新文件名或容量。
+                .put("deliveryDate", "")
                 .put("retentionRoot", temp.resolve("retention").toString());
         runPython(request, false);
     }

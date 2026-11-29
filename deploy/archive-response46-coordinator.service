@@ -1,0 +1,24 @@
+[Unit]
+Description=Archive response46 dual-machine delivery coordinator
+Wants=network-online.target
+After=network-online.target docker.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/archive-delivery-control/response46
+Environment=ARCHIVE_COORDINATOR_LOCAL_HOST=archive-primary
+Environment=ARCHIVE_COORDINATOR_SSH_CONFIG=/etc/archive-delivery-control/response46-ssh.conf
+EnvironmentFile=/etc/archive-delivery-control/response46.env
+ExecStart=/usr/bin/python3 -u /opt/archive-delivery-control/response46/scripts/production-dual-worker.py 46 20261125-response-dual --wave-size 100
+Restart=on-failure
+RestartSec=30
+KillMode=control-group
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -44,12 +44,12 @@
     </section>
 
     <section v-if="selectedId" class="section detail">
-      <div class="section-title"><h2>{{ selected?.channelCode }} · 小时趋势</h2><select v-model.number="hours" aria-label="趋势时间范围" @change="refreshTrend"><option :value="24">最近 24 小时</option><option :value="168">最近 7 天</option><option :value="720">最近 30 天</option></select></div>
+      <div class="section-title"><h2>{{ selected?.channelCode }} · 小时趋势</h2><span>最近 24 小时</span></div>
       <p>新增 {{ addedObjects }} 个文件 / {{ bytes(addedBytes) }}；覆盖和移除单独统计。</p>
       <p v-if="!trend.length">暂无成功扫描记录</p>
       <svg v-else viewBox="0 0 800 150" role="img" aria-label="每小时新增文件数柱状图"><line x1="0" y1="130" x2="800" y2="130" stroke="#cddbd8" /><g v-for="(point,index) in trend" :key="point.hour"><rect :x="index * 800 / trend.length + 2" :y="130 - point.addedObjects / peak * 115" :width="Math.max(1, 800 / trend.length - 4)" :height="Math.max(1, point.addedObjects / peak * 115)" fill="#168577"><title>{{ time(point.hour) }}：新增 {{ point.addedObjects }} 个，{{ bytes(point.addedBytes) }}</title></rect></g></svg>
       <div class="table-scroll"><table class="data-table"><thead><tr><th>小时（北京时间）</th><th>累计文件</th><th>累计容量</th><th>新增文件</th><th>新增容量</th><th>更新文件</th></tr></thead><tbody><tr v-for="point in trend" :key="point.hour"><td>{{ time(point.hour) }}</td><td>{{ number(point.objectCount) }}</td><td>{{ bytes(point.sizeBytes) }}</td><td>{{ number(point.addedObjects) }}</td><td>{{ bytes(point.addedBytes) }}</td><td>{{ number(point.changedObjects) }}</td></tr></tbody></table></div>
-      <h3>所选时段有新增数据的目录</h3><p v-if="!changes.length" class="empty">所选时段没有新增数据目录</p>
+      <h3>最近 24 小时有新增数据的目录</h3><p v-if="!changes.length" class="empty">最近 24 小时没有新增数据目录</p>
       <div v-else class="table-scroll"><table class="data-table"><thead><tr><th>渠道下的相对目录</th><th>新增文件</th><th>更新文件</th><th>进数容量</th></tr></thead><tbody><tr v-for="folder in changes" :key="folder.directory"><td>{{ folder.directory }}</td><td>{{ number(folder.addedObjects) }}</td><td>{{ number(folder.changedObjects) }}</td><td>{{ bytes(Number(folder.addedBytes) + Number(folder.changedBytes)) }}</td></tr></tbody></table></div>
     </section>
   </main>
@@ -63,7 +63,7 @@ import type { IngestChannel, IngestMonitorStatus, IngestTrend, IngestChange } fr
 const status = ref<IngestMonitorStatus>({ enabled: false, pollIntervalSeconds: 60, continuousPeriodSeconds: 1800, reportIntervalSeconds: 3600, dailyTimezone: 'Asia/Shanghai', channels: [], statisticsDate: '', bucketCosts: [], storageSummary: { currency: 'CNY', storedBytes: 0, monthlyStorage: 0, periodMonths: 1 }, pricing: { currency: 'CNY', storagePerGbMonth: 0.1135209, sourceCurrency: 'USD', sourceStoragePerGbMonth: 0.017, usdCnyRate: 6.6777, exchangeRateDate: '2026-11-20', exchangeRateSource: '', bytesPerGb: 1073741824, basis: '', region: 'ap-southeast-1', storageClass: 'Standard LRS', sourceUrl: '', verifiedOn: '' } })
 const selectedId = ref<number>()
 const selected = computed(() => status.value.channels.find(channel => channel.sourceId === selectedId.value))
-const hours = ref(24), trend = ref<IngestTrend[]>([]), changes = ref<IngestChange[]>([])
+const trend = ref<IngestTrend[]>([]), changes = ref<IngestChange[]>([])
 const error = ref(''), loading = ref(false)
 const peak = computed(() => Math.max(1, ...trend.value.map(point => point.addedObjects)))
 const addedObjects = computed(() => trend.value.reduce((sum,point) => sum + Number(point.addedObjects),0))
@@ -82,10 +82,10 @@ function time(value?: string) { return value ? new Date(value).toLocaleString('z
 function phase(channel: IngestChannel) { return channel.lastErrorCode ? '扫描失败' : !channel.observedAt ? '等待扫描' : channel.phase === 'ACTIVE' ? '小时汇总中' : channel.phase === 'OBSERVING' ? '观察进数' : '静默' }
 function money(value: number) { return `¥${Number(value).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` }
 async function refreshTrend() {
-  // 切换渠道或时间范围后只接受对应响应，避免慢请求覆盖新选择。
+  // 切换渠道后只接受对应响应，避免较慢的旧查询覆盖新选择。
   if (!selectedId.value) return
-  const sourceId = selectedId.value, range = hours.value
-  try { const [result,folders] = await Promise.all([getIngestTrend(sourceId,range),getIngestChanges(sourceId,range)]); if (sourceId === selectedId.value && range === hours.value) { trend.value = result; changes.value = folders; error.value = '' } }
+  const sourceId = selectedId.value
+  try { const [result,folders] = await Promise.all([getIngestTrend(sourceId,24),getIngestChanges(sourceId,24)]); if (sourceId === selectedId.value) { trend.value = result; changes.value = folders; error.value = '' } }
   catch (cause) { error.value = cause instanceof Error ? cause.message : String(cause) }
 }
 function selectChannel(channel: IngestChannel) { if (selectedId.value !== channel.sourceId) { trend.value = []; changes.value = [] }; selectedId.value = channel.sourceId; refreshTrend() }
@@ -108,7 +108,7 @@ defineExpose({ refresh })
 .heading h1 { font-size:30px; letter-spacing:-1px; margin:8px 0; }.eyebrow { font-size:11px; letter-spacing:1.5px; color:#64857d; }.heading p,.footnote { color:#7b8e88; font-size:12px; }
 .totals { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin:24px 0 34px; }.totals article { background:#eaf4f0; border:1px solid #d9e8e2; border-radius:14px; padding:20px; }.totals span,.totals small { display:block; color:#668077; font-size:12px; }.totals strong { display:block; font-size:28px; margin:12px 0 9px; font-weight:650; }
 .storage-summary { display:flex; justify-content:space-between; align-items:center; gap:24px; padding:24px; border-radius:14px; background:#174f40; color:#fff; }.storage-summary span { font-size:13px; color:#c7e1d6; }.storage-summary strong { display:block; font-size:34px; font-weight:650; margin-top:10px; }.storage-summary small { font-size:12px; font-weight:400; color:#c7e1d6; margin-left:12px; }.storage-summary p { font-size:12px; color:#d6e9e1; line-height:1.9; margin:0; }
-h2 { font-size:18px; margin:0; }.section { margin-top:30px; }.section-title { margin-bottom:16px; }.section-title > span { color:#81918c; font-size:12px; }.section-title select { width:150px; padding:8px; border:1px solid #d7e4df; border-radius:7px; color:#365b4c; background:white; }
+h2 { font-size:18px; margin:0; }.section { margin-top:30px; }.section-title { margin-bottom:16px; }.section-title > span { color:#81918c; font-size:12px; }
 .pricing { border:1px solid #e2eae6; border-radius:10px; padding:12px 16px; margin-bottom:16px; color:#668077; font-size:12px; }.pricing summary { cursor:pointer; color:#36786a; }.price-fields { display:flex; gap:16px; margin-top:16px; flex-wrap:wrap; }.price-fields label { display:flex; flex-direction:column; gap:6px; }.price-fields input,.price-fields select { padding:9px; border:1px solid #d7e4df; border-radius:6px; background:white; color:#203b36; width:180px; }.pricing p { line-height:1.7; }
 .bucket-grid,.channel-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }.bucket-card,.channel-card,.detail { background:white; border:1px solid #e0e9e4; border-radius:14px; padding:20px; }.bucket-card h3 { font-size:15px; margin:10px 0 18px; overflow-wrap:anywhere; }.pair { margin:9px 0; font-size:12px; }.pair span { color:#7e928a; }.estimates { display:grid; grid-template-columns:1fr 1fr; gap:14px; border-top:1px solid #edf2ef; margin-top:16px; padding-top:15px; }.estimates span { display:block; font-size:11px; color:#84938d; }.estimates strong { display:block; margin-top:8px; font-size:20px; font-weight:600; }
 .channel-card.selected { border-color:#86b8a8; }.channel-top button { font-size:17px; font-weight:650; color:#204f43; overflow-wrap:anywhere; text-align:left; }.channel-card button { border:0; background:none; padding:0; cursor:pointer; }.phase { flex-shrink:0; font-size:11px; padding:4px 8px; border-radius:20px; background:#eff3f1; color:#7a8a83; }.phase.active { color:#13866c; background:#e6f6ef; }.phase.failed { color:#a34545; background:#fbecec; }.bucket-name { font-size:11px; color:#8a9a94; overflow-wrap:anywhere; }.stock { display:flex; flex-direction:column; gap:6px; margin:22px 0; }.stock strong { font-size:29px; font-weight:650; }.stock span { color:#83958d; font-size:11px; }.channel-metrics { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }.channel-metrics small { display:block; font-size:10px; color:#8a9a94; }.channel-metrics b { display:block; font-size:14px; margin-top:8px; }.destinations { border-top:1px solid #eef3ef; margin-top:20px; padding-top:14px; font-size:11px; }.destinations small { color:#87998f; }.destinations p { color:#9aaba2; }.destinations div { display:flex; flex-direction:column; gap:5px; margin-top:12px; overflow-wrap:anywhere; }.destinations span { color:#7a8e83; }footer { border-top:1px solid #eef3ef; padding-top:14px; margin-top:18px; font-size:10px; color:#9baaa2; }footer button { font-size:11px; color:#39816b; }.footnote { line-height:1.8; }.detail > p { font-size:12px; color:#7a8e83; }.detail h3 { font-size:15px; margin-top:30px; }svg { width:100%; max-height:180px; margin:12px 0; }

@@ -1,6 +1,6 @@
 # 渠道看板与两表监控
 
-当前模型为 V29，监控业务集中在 `delivery-server/service/ingestmonitor`，不改变交付 DAG 和 V25 血缘。
+监控沿用 V29 两表模型，V33 增加历史采样 24 小时保留。监控业务集中在 `delivery-server/service/ingestmonitor`。
 
 ## 数据模型
 
@@ -8,9 +8,9 @@
 
 | 表 | 内容与约束 |
 | --- | --- |
-| `ingest_monitor_record` | 原 sample 重命名并合入 object；`record_type=OBJECT` 是最后成功的对象元数据，`SAMPLE` 是完整扫描总量与实际变化目录。两种形状有 CHECK，当前对象由 `(source_id, object_key)` 部分唯一索引约束 |
+| `ingest_monitor_record` | `record_type=OBJECT` 保存最后成功的对象元数据，`SAMPLE` 保存最近 24 小时的完整扫描总量与实际变化目录。两种形状有 CHECK，当前对象由 `(source_id, object_key)` 部分唯一索引约束 |
 | `ingest_monitor_notification` | 聚合群卡、来源 ID 数组、日报日期、SAMPLE 游标、发送确认和退避重试 |
-| `ingest_source`（已有） | 原 source_id/oss_uri 与自动 channel_code；monitor_* 保存范围总量、观察状态、连续进数和报告窗口 |
+| `ingest_source`（已有） | 原 source_id/oss_uri 与自动 channel_code。`monitor_*` 保存范围总量、观察状态、报告窗口以及过期采样的累计量和趋势起点 |
 
 V29 在一个迁移事务中保留既有采样 ID，将当前对象迁入 record 后直接 DROP `ingest_monitor_object`；`ingest_monitor_sample` 通过重命名消失。V28 已删除的独立状态、全目录缓存、日报全局表、通知渠道关系表不会恢复。数据库中不保留旧表、备份表或兼容视图。生产回退材料只放在受控私有备份目录。
 
@@ -36,11 +36,26 @@ V29 在一个迁移事务中保留既有采样 ID，将当前对象迁入 record
 | 指标 | 依据 |
 | --- | --- |
 | 当前存量 | 最近完整成功 LIST 的文件数与字节，不冒充传输量 |
-| 监控以来累计进数 | 首次基线之后，各范围总计 SAMPLE 的新增对象完整大小 + 覆盖对象当前大小，删除不冲减累计量 |
+| 监控以来累计进数 | 首次基线之后，新增对象完整大小 + 覆盖对象当前大小。各范围的近期总计和已归并的累计相加，删除不冲减累计量 |
 | 今日进数 | 北京时间 00:00 起的上述进数；首次存量基线不计入 |
 | 累计/今日交付与目标桶 | 现有 delivery_node 的真实成功 `oss.upload` 脱敏输出，经 delivery_submit.source_id 归渠道；同目标 URI 的重复成功只计一次，按首次成功时间归日，不把回验或重试重复算成交付 |
 
 只有实际新增/更新数据的文件所属目录进入 changes 列表；基线、无变化和只有删除的目录不显示。对象按页进入 PG 临时表，Java 不保留全桶清单；完整失败回滚，不能发布部分清单或误判删除。
+
+## 采样保留
+
+V33 使用采样时间实现滚动 24 小时保留。每个 API 监控轮次在同一 PG 会话互斥中最多清理 10,000 条过期 `SAMPLE`。归并过期范围总计与删除明细同一语句提交。`ingest_source` 保存最早监控时刻、过期累计进数、最后过期存量和正在观察或活跃窗口中的待报量。群卡入队和待报清零同事务。`OBJECT` 继续提供下一轮 LIST 比较，通知及企业微信确认长期保留。
+
+生产发布前通过下列只读查询记录当前和过期样本，核对上线前后的累计进数和最新对象快照。旧采样由后续监控轮次分批回收，首次回收后用同一口径核对过期积压。已有采样记录、来源状态和通知按生产变更流程备份。
+
+```sql
+SELECT count(*) FILTER (WHERE observed_at < now() - interval '24 hours') AS expired,
+       count(*) FILTER (WHERE observed_at >= now() - interval '24 hours') AS retained
+FROM archive_delivery.ingest_monitor_record
+WHERE record_type = 'SAMPLE';
+```
+
+2026-11-28 北京时间 10:46 发布到 jun-2。11:19 首次对账确认发布时积压的 120,851 条过期采样已全部归并，近 24 小时内有 5,117 条。11 个来源的累计进数、对象快照和 49 条企业微信确认均通过核对。 [生产发布验收](evidence/20261128-ingest-sample-retention-v33.json)
 
 ## 只估算存储费
 
@@ -73,7 +88,7 @@ GET  /api/v1/ingest-sources/{sourceId}/trend?hours=24
 GET  /api/v1/ingest-sources/{sourceId}/changes?hours=24&limit=200
 ```
 
-monitor 返回逻辑渠道、进数/目标桶、bucketCosts、storageSummary、pricing、statisticsDate；sourceId 为渠道查询入口，任意同渠道来源均查询聚合事实。时段 1..720 小时，变化目录最多 200 项；时间输出 ISO-8601 UTC，页面今日口径固定 Asia/Shanghai。
+monitor 返回逻辑渠道、进数/目标桶、bucketCosts、storageSummary、pricing、statisticsDate。sourceId 为渠道查询入口，任意同渠道来源均查询聚合事实。趋势和目录时段为 1 至 24 小时，变化目录最多 200 项。时间输出 ISO-8601 UTC，页面今日口径固定 Asia/Shanghai。
 
 ```dotenv
 ARCHIVE_INGEST_MONITOR_ENABLED=true

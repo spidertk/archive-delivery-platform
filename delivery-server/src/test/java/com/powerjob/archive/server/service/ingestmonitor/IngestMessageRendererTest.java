@@ -20,7 +20,7 @@ class IngestMessageRendererTest {
     @Test void nativeCardLinksToOwnMonitorAndShowsTodayWithStorageEstimate() throws Exception {
         // 卡片与看板采用同一今日统计，点击自己的 IP 页面，不再跳转云控制台。
         when(dashboard.channels(now)).thenReturn(List.of(Map.of("sourceId",1,"incomingTodayBytes",1_000_000_000L,"sizeBytes",6137079584256L)));
-        var message=mapper.readTree(renderer.render("DAILY",List.of(new MonitorNoticeStore.Report(channel("incoming"),0,0,0,0,List.of())),now));
+        var message=mapper.readTree(renderer.render("DAILY",List.of(new MonitorNoticeStore.Report(channel("incoming"),0,0,List.of())),now));
         assertEquals("template_card",message.path("msgtype").asText());
         var card=message.path("template_card");
         assertEquals(settings.getDashboardUrl(),card.path("card_action").path("url").asText());
@@ -34,14 +34,14 @@ class IngestMessageRendererTest {
         // 一级目录重名时加桶名，避免两个渠道在群里无法区分。
         var left=channel("incoming");
         var right=new MonitorNoticeStore.Channel(2,"oss://other/incoming/","incoming","other",List.of(2L),1,10,"IDLE",now,false,null,0);
-        String content=renderer.render("DAILY",List.of(new MonitorNoticeStore.Report(left,0,0,0,0,List.of()),new MonitorNoticeStore.Report(right,0,0,0,0,List.of())),now);
+        String content=renderer.render("DAILY",List.of(new MonitorNoticeStore.Report(left,0,0,List.of()),new MonitorNoticeStore.Report(right,0,0,List.of())),now);
         assertTrue(content.contains("bucket/incoming"));assertTrue(content.contains("other/incoming"));
     }
 
     @Test void activityCardMonthlyTotalIncludesQuietChannels() throws Exception {
         // 主动通知只列进数渠道，但月费必须覆盖全部监控存量，不能把静默渠道漏算。
         when(dashboard.channels(now)).thenReturn(List.of(Map.of("sourceId",1,"sizeBytes",1_073_741_824L),Map.of("sourceId",2,"sizeBytes",2_147_483_648L)));
-        var report=new MonitorNoticeStore.Report(channel("incoming"),1,1_073_741_824L,0,0,List.of());
+        var report=new MonitorNoticeStore.Report(channel("incoming"),1,1_073_741_824L,List.of());
         var content=mapper.readTree(renderer.render("ACTIVE",List.of(report),now)).path("template_card").path("sub_title_text").asText();
         assertTrue(content.contains("总存储1个月预估 ¥0.34"));
         assertTrue(content.contains("1 USD=6.6777 CNY（2026-11-20）"));
@@ -50,7 +50,7 @@ class IngestMessageRendererTest {
     @Test void changesAreBoundedAndDoNotAddUnchangedDirectories() throws Exception {
         // 群卡最多三条真实变化目录；完整列表在只读看板，不在群里分段刷屏。
         var changes=IntStream.range(0,20).mapToObj(i->new MonitorNoticeStore.Change("temp/new/"+i+"/",1,1_000_000_000,20)).toList();
-        var card=mapper.readTree(renderer.render("HOURLY",List.of(new MonitorNoticeStore.Report(channel("incoming"),20,20_000_000_000L,0,0,changes)),now)).path("template_card");
+        var card=mapper.readTree(renderer.render("HOURLY",List.of(new MonitorNoticeStore.Report(channel("incoming"),20,20_000_000_000L,changes)),now)).path("template_card");
         assertEquals("20.00 GB",card.path("emphasis_content").path("title").asText());
         assertEquals(3,card.path("quote_area").path("quote_text").asText().split("\n").length);
         assertEquals("<0.01 GB",IngestMessageRenderer.size(1000));

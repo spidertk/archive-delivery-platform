@@ -5,10 +5,12 @@ import json
 import os
 import sys
 from pathlib import Path, PurePosixPath
-from ftp_retention import retain_delivery_date
+from ftp_policy import download_window_retry_seconds
+from ftp_retention import hold_account_transfer
+from ftp_capacity import reserve_capacity
 
 REQUIRED = {"host", "port", "username", "password", "rootPath", "remotePath", "sourcePath",
-            "downloadPath", "expectedSize", "expectedSha256", "cleanupOtherDeliveryDates", "deliveryDate", "retentionRoot"}
+            "downloadPath", "expectedSize", "expectedSha256", "deliveryDate", "retentionRoot"}
 
 
 def sha256(path):
@@ -30,25 +32,43 @@ def make_remote_directories(ftp, root, relative):
                 raise
 
 
-def remote_matches(ftp, remote, expected_size, expected_sha):
+def remote_size(ftp, remote):
     try:
-        if ftp.size(remote) != expected_size:
-            return False
-        digest = hashlib.sha256()
-        ftp.retrbinary("RETR " + remote, digest.update)
-        return digest.hexdigest() == expected_sha
+        return ftp.size(remote)
     except ftplib.error_perm as error:
-        if str(error).startswith("550"):
-            return None
-        raise
+        if not str(error).startswith("550"):
+            raise
+        return None
+
+
+def remote_matches(ftp, remote, expected_size, expected_sha):
+    """返回已存在文件的完整匹配结果，缺失时才允许发布新文件名。"""
+    size = remote_size(ftp, remote)
+    if size is None:
+        return None
+    if size != expected_size:
+        return False
+    digest = hashlib.sha256()
+    ftp.retrbinary("RETR " + remote, digest.update)
+    return digest.hexdigest() == expected_sha
+
+
+def discard_remote_partial(ftp, path):
+    """每次 DELE 前复核业务时钟，下载窗口内将清理交给 07:00 后的重试。"""
+    retry_after = download_window_retry_seconds()
+    if not retry_after:
+        ftp.delete(path)
+    return retry_after
+
+
+def download_window_wait(seconds):
+    return {"status": "DOWNLOAD_WINDOW_WAIT", "retryAfterSeconds": seconds}
 
 
 def transfer(request, verify_only=False):
     """FTP 同名不同 SHA 永不覆盖；下载核验通过后才从 .partial 原子封存最终文件。"""
     if set(request) != REQUIRED:
         raise ValueError("FTP request fields do not match the fixed contract")
-    if verify_only and request["cleanupOtherDeliveryDates"]:
-        raise ValueError("Read-only FTP verification cannot enable retention cleanup")
     source = Path(request["sourcePath"]).resolve(strict=True)
     if not source.is_file() or source.stat().st_size != request["expectedSize"] or sha256(source) != request["expectedSha256"]:
         raise ValueError("Verified OSS copy does not match expected size/SHA")
@@ -58,8 +78,6 @@ def transfer(request, verify_only=False):
     root = PurePosixPath(request["rootPath"])
     if not root.is_absolute() or ".." in root.parts or any(c in str(root) for c in "\\\r\n"):
         raise ValueError("Unsafe FTP root path")
-    if not isinstance(request["cleanupOtherDeliveryDates"], bool):
-        raise ValueError("FTP cleanup policy must be boolean")
     remote_full = str(root / remote).replace("//", "/")
     download = Path(request["downloadPath"]).resolve()
     if download.name != remote.name:
@@ -72,12 +90,15 @@ def transfer(request, verify_only=False):
         ftp.login(request["username"], request["password"])
         ftp.voidcmd("TYPE I")
         print(f"FTP_CONNECTED host={request['host']} rootPath={root} remotePath={remote_full}", flush=True)
-        with retain_delivery_date(ftp, request) as removed:
-            if removed:
-                print("FTP_DATE_CLEANUP " + json.dumps({"deliveryDate": request["deliveryDate"], "removedDates": removed}), flush=True)
-            if verify_only:
-                return verify_existing(ftp, request, remote_full)
-            return transfer_verified(ftp, request, source, remote, root, remote_full, download, partial, removed)
+        if verify_only:
+            return verify_existing(ftp, request, remote_full)
+        with hold_account_transfer(request):
+            # 容量只检查当前交付日；独立运维与传输共享账户锁，上传流程不处理历史成品。
+            with reserve_capacity(ftp, request) as reservation:
+                if not reservation.granted:
+                    return {"status": "CAPACITY_WAIT", "retryAfterSeconds": 60}
+                return transfer_verified(ftp, request, source, remote, root, remote_full, download, partial,
+                                         reservation)
     finally:
         try:
             ftp.quit()
@@ -105,25 +126,32 @@ def verify_existing(ftp, request, remote_full):
     ftp.retrbinary("RETR " + remote_full, consume, blocksize=1024 * 1024)
     if received != size or digest.hexdigest() != request["expectedSha256"]:
         raise ValueError("FTP download size/SHA mismatch")
+    # 外验的 NO_PARTIAL 也检查同包远端暂存，读到遗留文件时原样保留并停止出具收据。
+    if remote_size(ftp, remote_full + ".partial") is not None:
+        raise ValueError("FTP staging file remains after publication")
     return {"uri": "ftp://" + request["host"] + remote_full,
-            "sizeBytes": received, "sha256": digest.hexdigest(), "removedDates": []}
+            "sizeBytes": received, "sha256": digest.hexdigest()}
 
 
-def transfer_verified(ftp, request, source, remote, root, remote_full, download, partial, removed):
+def transfer_verified(ftp, request, source, remote, root, remote_full, download, partial, reservation):
     """一次 RETR 同时完成远端 SHA 与本地回验，只有完整文件才原子发布。"""
-    try:
-        existing_size = ftp.size(remote_full)
-    except ftplib.error_perm as error:
-        if not str(error).startswith("550"):
-            raise
-        existing_size = None
+    existing_size = remote_size(ftp, remote_full)
+    if reservation.final_exists and existing_size is None:
+        raise ValueError("FTP final file listed but not readable by SIZE")
     if existing_size is not None and existing_size != request["expectedSize"]:
         raise ValueError("FTP remote exists with different size or SHA")
     remote_partial = remote_full + ".partial"
     retrieval_path = remote_full
+    upload_started = False
     try:
         if existing_size is None:
             make_remote_directories(ftp, str(root), remote)
+            # STOR 会截断同名暂存文件。持同包预留锁先清除旧暂存，保护窗口则等待重试。
+            if reservation.partial_exists:
+                retry_after = discard_remote_partial(ftp, remote_partial)
+                if retry_after:
+                    return download_window_wait(retry_after)
+            upload_started = True
             with source.open("rb") as stream:
                 ftp.storbinary("STOR " + remote_partial, stream)
             retrieval_path = remote_partial
@@ -139,8 +167,18 @@ def transfer_verified(ftp, request, source, remote, root, remote_full, download,
             if concurrent is None:
                 ftp.rename(remote_partial, remote_full)
             else:
-                ftp.delete(remote_partial)
+                retry_after = discard_remote_partial(ftp, remote_partial)
+                if retry_after:
+                    partial.unlink(missing_ok=True)
+                    return download_window_wait(retry_after)
+            upload_started = False
             print(f"FTP_UPLOAD_VERIFIED remotePath={remote_full} size={request['expectedSize']} sha256={request['expectedSha256']}", flush=True)
+        elif reservation.partial_exists:
+            # 仅在最终文件完整匹配后处理本包遗留暂存，等待期间保留两者供后续复核。
+            retry_after = discard_remote_partial(ftp, remote_partial)
+            if retry_after:
+                partial.unlink(missing_ok=True)
+                return download_window_wait(retry_after)
         if download.exists():
             if download.stat().st_size != request["expectedSize"] or sha256(download) != request["expectedSha256"]:
                 raise ValueError("Local FTP verification target exists with different size or SHA")
@@ -149,9 +187,9 @@ def transfer_verified(ftp, request, source, remote, root, remote_full, download,
             os.replace(partial, download)
     except Exception:
         partial.unlink(missing_ok=True)
-        if existing_size is None:
+        if upload_started:
             try:
-                ftp.delete(remote_partial)
+                discard_remote_partial(ftp, remote_partial)
             except ftplib.all_errors:
                 pass
         raise
@@ -159,8 +197,7 @@ def transfer_verified(ftp, request, source, remote, root, remote_full, download,
         "uri": "ftp://" + request["host"] + remote_full,
         "downloadPath": str(download),
         "sizeBytes": download.stat().st_size,
-        "sha256": sha256(download),
-        "removedDates": removed
+        "sha256": sha256(download)
     }
 
 

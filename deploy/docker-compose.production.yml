@@ -19,6 +19,8 @@ x-worker-common: &worker-common
     SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: ${ARCHIVE_WORKER_DB_POOL_SIZE:-4}
     ARCHIVE_UPGRADE_AUTHORIZED: ${ARCHIVE_UPGRADE_AUTHORIZED:-}
     ARCHIVE_WORKER_GROUP: ${ARCHIVE_WORKER_GROUP:-group1}
+    # 标签用于排除跨机扩展前遗留的不可达 Worker 地址。
+    POWERJOB_WORKER_TAG: ${ARCHIVE_WORKER_GROUP:-group1}
     ARCHIVE_MAX_RUNNING_TASKS: ${ARCHIVE_MAX_RUNNING_TASKS:-8}
     ARCHIVE_PREPARATION_DOWNLOAD_THREADS: ${ARCHIVE_PREPARATION_DOWNLOAD_THREADS:-16}
     ARCHIVE_TASK_LEASE_SECONDS: ${ARCHIVE_TASK_LEASE_SECONDS:-900}
@@ -90,7 +92,7 @@ services:
       ARCHIVE_DB_USER: ${ARCHIVE_DB_USER:?ARCHIVE_DB_USER is required}
       ARCHIVE_DB_PASSWORD: ${ARCHIVE_DB_PASSWORD:?ARCHIVE_DB_PASSWORD is required}
       ARCHIVE_UPGRADE_AUTHORIZED: ${ARCHIVE_UPGRADE_AUTHORIZED:-}
-      # 只在 API 进程扫描来源；机器人地址是受控 Secret，不传给 Worker 或看板。
+      # 仅 API 扫描来源并发送通知。渠道播报和手动交付汇总共用受控机器人地址。
       ARCHIVE_INGEST_MONITOR_ENABLED: ${ARCHIVE_INGEST_MONITOR_ENABLED:-false}
       ARCHIVE_INGEST_MONITOR_POLL_INTERVAL_MS: ${ARCHIVE_INGEST_MONITOR_POLL_INTERVAL_MS:-60000}
       ARCHIVE_INGEST_MONITOR_CONTINUOUS_PERIOD: ${ARCHIVE_INGEST_MONITOR_CONTINUOUS_PERIOD:-PT30M}
@@ -127,51 +129,75 @@ services:
 
   worker-1:
     <<: *worker-common
+    # 跨机 Worker 回报调度结果使用独立宿主机端口，默认仅回环绑定。
+    ports: ["${ARCHIVE_POWERJOB_WORKER_BIND_ADDRESS:-127.0.0.1}:27801:27777"]
     environment:
       <<: *worker-environment
       HOSTNAME: worker-1
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} ${ARCHIVE_WORKER_1_NETWORK_OPTIONS:-}"
 
   worker-2:
     <<: *worker-common
+    # 跨机 Worker 回报调度结果使用独立宿主机端口，默认仅回环绑定。
+    ports: ["${ARCHIVE_POWERJOB_WORKER_BIND_ADDRESS:-127.0.0.1}:27802:27777"]
     environment:
       <<: *worker-environment
       HOSTNAME: worker-2
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} ${ARCHIVE_WORKER_2_NETWORK_OPTIONS:-}"
 
   worker-3:
     <<: *worker-common
+    # 跨机 Worker 回报调度结果使用独立宿主机端口，默认仅回环绑定。
+    ports: ["${ARCHIVE_POWERJOB_WORKER_BIND_ADDRESS:-127.0.0.1}:27803:27777"]
     environment:
       <<: *worker-environment
       HOSTNAME: worker-3
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} ${ARCHIVE_WORKER_3_NETWORK_OPTIONS:-}"
 
   worker-4:
     <<: *worker-common
+    # 跨机 Worker 回报调度结果使用独立宿主机端口，默认仅回环绑定。
+    ports: ["${ARCHIVE_POWERJOB_WORKER_BIND_ADDRESS:-127.0.0.1}:27804:27777"]
     environment:
       <<: *worker-environment
       HOSTNAME: worker-4
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} ${ARCHIVE_WORKER_4_NETWORK_OPTIONS:-}"
 
   worker-5:
     <<: *worker-common
+    # 跨机 Worker 回报调度结果使用独立宿主机端口，默认仅回环绑定。
+    ports: ["${ARCHIVE_POWERJOB_WORKER_BIND_ADDRESS:-127.0.0.1}:27805:27777"]
     environment:
       <<: *worker-environment
       HOSTNAME: worker-5
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} ${ARCHIVE_WORKER_5_NETWORK_OPTIONS:-}"
 
   worker-6:
     <<: *worker-common
+    # 跨机 Worker 回报调度结果使用独立宿主机端口，默认仅回环绑定。
+    ports: ["${ARCHIVE_POWERJOB_WORKER_BIND_ADDRESS:-127.0.0.1}:27806:27777"]
     environment:
       <<: *worker-environment
       HOSTNAME: worker-6
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} ${ARCHIVE_WORKER_6_NETWORK_OPTIONS:-}"
 
   worker-7:
     <<: *worker-common
+    # 跨机 Worker 回报调度结果使用独立宿主机端口，默认仅回环绑定。
+    ports: ["${ARCHIVE_POWERJOB_WORKER_BIND_ADDRESS:-127.0.0.1}:27807:27777"]
     environment:
       <<: *worker-environment
       HOSTNAME: worker-7
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} ${ARCHIVE_WORKER_7_NETWORK_OPTIONS:-}"
 
   worker-8:
     <<: *worker-common
+    # 跨机 Worker 回报调度结果使用独立宿主机端口，默认仅回环绑定。
+    ports: ["${ARCHIVE_POWERJOB_WORKER_BIND_ADDRESS:-127.0.0.1}:27808:27777"]
     environment:
       <<: *worker-environment
       HOSTNAME: worker-8
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} ${ARCHIVE_WORKER_8_NETWORK_OPTIONS:-}"
 
   ftp-june:
     profiles: ["embedded-ftp"]

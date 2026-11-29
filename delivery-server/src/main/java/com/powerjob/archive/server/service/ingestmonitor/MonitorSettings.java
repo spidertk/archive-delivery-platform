@@ -1,5 +1,6 @@
 package com.powerjob.archive.server.service.ingestmonitor;
 
+import com.powerjob.archive.server.service.notification.WeComWebhookClient;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
@@ -43,7 +44,7 @@ public class MonitorSettings {
                 || maxObjects < 1 || pipelineCode == null || pipelineCode.isBlank()) {
             throw new IllegalArgumentException("Invalid ingest monitor timing or inventory limit");
         }
-        WeComNotifier.validateAddress(webhookUrl);
+        WeComWebhookClient.address(webhookUrl);
         validateDashboard();
 
     }

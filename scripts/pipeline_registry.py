@@ -94,9 +94,23 @@ def select(case_id, root=ROOT):
     return matches[0]
 
 
+def production_targets(golden):
+    # 生产入口与独立回验使用同一份目标快照，实际 FTP 地址从受控环境注入。
+    targets = []
+    for index, target in enumerate(golden["targets"], 1):
+        host = target["host"]
+        if host == "replace-ftp-host":
+            name = f"PROD_ENTITY_{index}_HOST"
+            host = os.environ.get(name, "").strip()
+            if not host or host == "replace-ftp-host":
+                raise ValueError(f"{name} is required for the selected production case")
+        targets.append({**target, "host": host})
+    return targets
+
+
 def emit_shell(case):
     golden = case["golden"]
-    targets = golden["targets"]
+    targets = production_targets(golden)
     values = {
         "PROD_ENTITY_COUNT": len(targets),
         "PROD_TARGET_COUNT": int(os.environ.get("PROD_TARGET_COUNT", sum(target["targetCount"] for target in targets))),
@@ -134,10 +148,11 @@ def main():
     if args.command == "show":
         print(json.dumps(case["golden"], ensure_ascii=False, indent=2))
     elif args.command == "materialize":
+        golden = {**case["golden"], "targets": production_targets(case["golden"])}
         (ROOT / "deploy" / "pipeline.production.json").write_text(
             json.dumps(case["definition"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         (ROOT / "deploy" / "golden-case.json").write_text(
-            json.dumps(case["golden"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            json.dumps(golden, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.chmod(ROOT / "deploy" / "pipeline.production.json", 0o600)
         os.chmod(ROOT / "deploy" / "golden-case.json", 0o600)
         print(f"Materialized pipeline case {case['caseId']} from {case['path'].name}")

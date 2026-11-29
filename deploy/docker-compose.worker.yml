@@ -2,14 +2,26 @@ x-worker-common: &worker-common
   build:
     context: ..
     dockerfile: deploy/Dockerfile.worker
+  image: ${ARCHIVE_WORKER_IMAGE:-archive-delivery-worker:production}
+  restart: unless-stopped
   network_mode: host
+  # 容器不继承宿主机 hosts；主机网络内通过同机隧道发现及连接 PowerJob。
+  extra_hosts:
+    - "powerjob-server:127.0.0.1"
   environment: &worker-environment
     SPRING_PROFILES_ACTIVE: production
     ARCHIVE_DB_URL: ${ARCHIVE_DB_URL:?ARCHIVE_DB_URL is required}
     ARCHIVE_DB_USER: ${ARCHIVE_DB_USER:-archive}
     ARCHIVE_DB_PASSWORD: ${ARCHIVE_DB_PASSWORD:?ARCHIVE_DB_PASSWORD is required}
     ARCHIVE_WORKER_GROUP: ${ARCHIVE_WORKER_GROUP:-group2}
-    ARCHIVE_MAX_RUNNING_TASKS: ${ARCHIVE_MAX_RUNNING_TASKS:-3}
+    # 标签用于排除跨机扩展前遗留的不可达 Worker 地址。
+    POWERJOB_WORKER_TAG: ${ARCHIVE_WORKER_GROUP:-group2}
+    # 八个同机 Worker 共享组内上限；有界堆与连接池为 Python 和主库保留资源。
+    ARCHIVE_MAX_RUNNING_TASKS: ${ARCHIVE_MAX_RUNNING_TASKS:-8}
+    SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: ${ARCHIVE_WORKER_DB_POOL_SIZE:-4}
+    ARCHIVE_PREPARATION_DOWNLOAD_THREADS: ${ARCHIVE_PREPARATION_DOWNLOAD_THREADS:-16}
+    ARCHIVE_TASK_LEASE_SECONDS: ${ARCHIVE_TASK_LEASE_SECONDS:-900}
+    ARCHIVE_CLEANUP_WORK_AFTER_VERIFY: ${ARCHIVE_CLEANUP_WORK_AFTER_VERIFY:-true}
     POWERJOB_ENABLED: "true"
     POWERJOB_APP_NAME: ${POWERJOB_APP_NAME:-archive-delivery}
     POWERJOB_SERVER_ADDRESS: ${POWERJOB_SERVER_ADDRESS:?POWERJOB_SERVER_ADDRESS is required}
@@ -24,21 +36,57 @@ services:
       <<: *worker-environment
       HOSTNAME: worker-4
       POWERJOB_WORKER_PORT: "27777"
-      JAVA_TOOL_OPTIONS: "-Dpowerjob.network.external.address=${POWERJOB_EXTERNAL_ADDRESS:?POWERJOB_EXTERNAL_ADDRESS is required} -Dpowerjob.network.external.port=27777"
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} -Dpowerjob.network.external.address=${POWERJOB_EXTERNAL_ADDRESS:?POWERJOB_EXTERNAL_ADDRESS is required} -Dpowerjob.network.external.port=27777"
   worker-5:
     <<: *worker-common
     environment:
       <<: *worker-environment
       HOSTNAME: worker-5
       POWERJOB_WORKER_PORT: "27778"
-      JAVA_TOOL_OPTIONS: "-Dpowerjob.network.external.address=${POWERJOB_EXTERNAL_ADDRESS:?POWERJOB_EXTERNAL_ADDRESS is required} -Dpowerjob.network.external.port=27778"
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} -Dpowerjob.network.external.address=${POWERJOB_EXTERNAL_ADDRESS:?POWERJOB_EXTERNAL_ADDRESS is required} -Dpowerjob.network.external.port=27778"
   worker-6:
     <<: *worker-common
     environment:
       <<: *worker-environment
       HOSTNAME: worker-6
       POWERJOB_WORKER_PORT: "27779"
-      JAVA_TOOL_OPTIONS: "-Dpowerjob.network.external.address=${POWERJOB_EXTERNAL_ADDRESS:?POWERJOB_EXTERNAL_ADDRESS is required} -Dpowerjob.network.external.port=27779"
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} -Dpowerjob.network.external.address=${POWERJOB_EXTERNAL_ADDRESS:?POWERJOB_EXTERNAL_ADDRESS is required} -Dpowerjob.network.external.port=27779"
+
+  worker-7:
+    <<: *worker-common
+    environment:
+      <<: *worker-environment
+      HOSTNAME: worker-7
+      POWERJOB_WORKER_PORT: "27780"
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} -Dpowerjob.network.external.address=${POWERJOB_EXTERNAL_ADDRESS:?POWERJOB_EXTERNAL_ADDRESS is required} -Dpowerjob.network.external.port=27780"
+  worker-8:
+    <<: *worker-common
+    environment:
+      <<: *worker-environment
+      HOSTNAME: worker-8
+      POWERJOB_WORKER_PORT: "27781"
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} -Dpowerjob.network.external.address=${POWERJOB_EXTERNAL_ADDRESS:?POWERJOB_EXTERNAL_ADDRESS is required} -Dpowerjob.network.external.port=27781"
+  worker-9:
+    <<: *worker-common
+    environment:
+      <<: *worker-environment
+      HOSTNAME: worker-9
+      POWERJOB_WORKER_PORT: "27782"
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} -Dpowerjob.network.external.address=${POWERJOB_EXTERNAL_ADDRESS:?POWERJOB_EXTERNAL_ADDRESS is required} -Dpowerjob.network.external.port=27782"
+  worker-10:
+    <<: *worker-common
+    environment:
+      <<: *worker-environment
+      HOSTNAME: worker-10
+      POWERJOB_WORKER_PORT: "27783"
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} -Dpowerjob.network.external.address=${POWERJOB_EXTERNAL_ADDRESS:?POWERJOB_EXTERNAL_ADDRESS is required} -Dpowerjob.network.external.port=27783"
+  worker-11:
+    <<: *worker-common
+    environment:
+      <<: *worker-environment
+      HOSTNAME: worker-11
+      POWERJOB_WORKER_PORT: "27784"
+      JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} -Dpowerjob.network.external.address=${POWERJOB_EXTERNAL_ADDRESS:?POWERJOB_EXTERNAL_ADDRESS is required} -Dpowerjob.network.external.port=27784"
 
 volumes:
   archive_data:

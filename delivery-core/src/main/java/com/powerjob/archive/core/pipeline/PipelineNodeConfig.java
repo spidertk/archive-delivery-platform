@@ -16,22 +16,19 @@ public class PipelineNodeConfig {
     }
 
     public OssNodeConfig oss(NodeDefinition node, boolean source) {
+        // 同名模式只接受显式 JSON 布尔值，避免字符串被 Jackson 隐式转换后切换历史路径规则。
+        Object useFtpFileName = node.config().get("useFtpFileName");
+        if (node.config().containsKey("useFtpFileName") && !(useFtpFileName instanceof Boolean)) {
+            throw new IllegalArgumentException("OSS useFtpFileName must be boolean");
+        }
         OssNodeConfig config = mapper.convertValue(node.config(), OssNodeConfig.class);
         config.validate(source);
         return config;
     }
 
     public FtpNodeConfig ftp(NodeDefinition node) {
-        // 删除策略必须显式为布尔值，且日期必须是直属目录，发布时阻止宽泛路径清理。
-        Object cleanup = node.config().get("cleanupOtherDeliveryDates");
-        if (cleanup != null && !(cleanup instanceof Boolean)) {
-            throw new IllegalArgumentException("FTP cleanupOtherDeliveryDates must be boolean");
-        }
         FtpNodeConfig config = mapper.convertValue(node.config(), FtpNodeConfig.class);
         config.validate();
-        if (config.cleanupOtherDeliveryDates() && !"{deliveryDate}".equals(node.config().get("remotePathTemplate"))) {
-            throw new IllegalArgumentException("FTP date cleanup requires the direct {deliveryDate} path template");
-        }
         return config;
     }
 

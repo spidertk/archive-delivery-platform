@@ -14,4 +14,8 @@ for CASE_ID in "${CASES[@]}"; do
   echo "Starting golden production case=$CASE_ID"
   PIPELINE_CASE="$CASE_ID" ./scripts/production-pipeline.sh
 done
-printf 'Golden production registry passed cases=%s\n' "${CASES[*]}"
+if [[ "${PROD_PLAN_ONLY:-false}" == "true" ]]; then
+  printf 'Production planning completed cases=%s; delivery verification is still pending.\n' "${CASES[*]}"
+else
+  printf 'Golden production registry passed cases=%s\n' "${CASES[*]}"
+fi

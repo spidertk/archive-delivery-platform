@@ -2,9 +2,9 @@
 
 ## 1. 当前范围与事实
 
-本手册保留 `alibaba/jun` 的历史交付示例；当前 jun-2 的生产 Compose 为 8 个同机 group1 Worker，组内并发 8，资源档见 [jun-2-capacity.md](jun-2-capacity.md)。archive-batch 全量下载来源 OSS，按不超过 100 MiB 顺序规划批次包并按 entityWorkers 容量分配实体与实际 Worker，不设置合并包下限，剩余小尾包正常交付；archive-delivery 每次按 targetCount 消费未分配包。gzip 级别为 5，业务时区 Asia/Shanghai，截止时间为 deliveryDate 次日 02:00。
+本手册保留 `alibaba/jun` 的历史交付示例。生产启动、迁移和资源核验见 [当前部署手册](deploy.md)。当前 jun-2 的生产 Compose 为 8 个同机 group1 Worker，组内并发 8，资源档见 [jun-2-capacity.md](jun-2-capacity.md)。archive-batch 全量下载来源 OSS，按不超过 100 MiB 顺序规划批次包并按 entityWorkers 容量分配实体与实际 Worker，不设置合并包下限，剩余小尾包正常交付；archive-delivery 每次按 targetCount 消费未分配包。gzip 级别为 5，业务时区 Asia/Shanghai，截止时间为 deliveryDate 次日 02:00。
 
-当前验证来源：
+历史示例来源：
 
 ```text
 oss://sg-storage-20261013-6vmlk/internal/gpt-sse-wire-fix-20261112-v1/products/
@@ -17,7 +17,7 @@ OSS: june/<deliveryDate>-<deliveryBatch>-june/batch_NNNNNNN.tar.gz
 FTP: /srv/maas-sftp/maasData/archive/june/<deliveryDate>/batch_NNNNNNN.tar.gz
 ```
 
-包号在 BATCH_CREATE 内连续。同一批次每次 BATCH_SUBMIT 创建不同 deliveryId 并领取不同包，不能重复消费或重名覆盖。FTP 路径只保留 deliveryDate，同日不同批次会共享目录，必须保持包名唯一；同名不同 SHA 会阻断而不是覆盖。BATCH_CREATE 只有在全部规划包交付后才为 DELIVERED；只消费部分包时保持 PROCESSING。
+历史用例的批次包号在 BATCH_CREATE 内连续。使用 V30 的 FTP 文件编号见 [当日编号和配额](production-operations.md#ftp-交付日期目录累计与配额)。同一批次每次 BATCH_SUBMIT 创建不同 deliveryId 并领取不同包，不能重复消费或重名覆盖。FTP 路径只保留 deliveryDate，同日不同批次会共享目录，必须保持包名唯一；同名不同 SHA 会阻断而不是覆盖。BATCH_CREATE 只有在全部规划包交付后才为 DELIVERED；只消费部分包时保持 PROCESSING。
 
 ## 2. 本地自动流水线
 
@@ -40,7 +40,7 @@ chmod 600 deploy/.env
 
 核对数据库、PowerJob、OSS 和 FTP 凭据均为独立强随机值，并配置：
 
-- `COMPOSE_PROFILES=embedded-ftp`，当前 jun 使用内置 ftp-june；如复用已有外部 FTP 则改为空值并配置其实际账户。
+- 历史示例以 `COMPOSE_PROFILES=embedded-ftp` 启用内置 ftp-june。部署时复用已有外部 FTP 则设置为空值并配置其实际账户。
 - `PROD_ENTITY_1_VENDOR_CODE=alibaba`、`PROD_ENTITY_1_ENTITY_CODE=jun`、`PROD_ENTITY_1_ACCOUNT=june`。
 - `PROD_ENTITY_1_HOST=ftp-june`、`ENTITY_1_WORKER_GROUP=group1`。
 - `PROD_JUNE_HOST_ROOT=/srv/maas-sftp/maasData/archive/june`。
@@ -60,13 +60,13 @@ PROD_OSS_URI='oss://sg-storage-20261013-6vmlk/internal/gpt-sse-wire-fix-20261112
 
 脚本顺序：
 
-1. 启动并到达 Flyway V25，初始化三个 PowerJob 通用调度。
+1. 启动并核对 Flyway 已成功应用 V30，初始化三个 PowerJob 通用调度。2026-11-15 的历史验收按当时的迁移版本解释。
 2. 发布 archive-batch 与 archive-delivery 不可变版本，登记来源和 alibaba/jun。
 3. 真实检查来源 OSS、目标 Bucket 和 FTP；失败不创建批次。
 4. POST `/api/v1/delivery-batches` 创建一次批次，有界等待全量下载和规划完成。
 5. 校验规划包数至少为两次提交合计 200，随后两次 POST `/api/v1/deliveries`，每次 targetCount=100。
-6. 每次分别等待 100 个任务 SUCCEEDED、主单 DELIVERED，并独立执行 SOURCE_GET、TARGET_GET、FTP_GET、SIZE_SHA、NO_PARTIAL。
-7. 最终核对两次任务合计 200、批次 DELIVERED 包数 200、原始文件关系数、包名区间、FTP 文件数和无 `.partial`。
+6. 每笔交付单分别等待其 100 个任务为 SUCCEEDED、该交付单为 DELIVERED，再独立执行 SOURCE_GET、TARGET_GET、FTP_GET、SIZE_SHA、NO_PARTIAL。
+7. 最终核对两笔交付合计 200 个任务及已交付包、原始文件关系数、包名区间、FTP 文件数和无 `.partial`。父批次在全部规划包交付后才为 DELIVERED。
 
 固定批次复用时，相同 BATCH_CREATE 参数返回原批次；每次 BATCH_SUBMIT 都会继续消费后续未分配包。剩余包不足时准备状态变为 BLOCKED，不能 SQL 绕过。
 

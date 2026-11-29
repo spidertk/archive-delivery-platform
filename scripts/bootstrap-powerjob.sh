@@ -48,18 +48,19 @@ app_response="$(curl -fsS --connect-timeout 5 --max-time 10 -H 'Content-Type: ap
 APP_ID="$(python3 -c 'import json,sys; p=json.load(sys.stdin); assert p.get("success",False); print(p["data"]["id"])' <<<"$app_response")"
 echo "PowerJob app $APP_NAME id=$APP_ID"
 save_job() {
-  local name="$1" execute_type="$2" interval_ms="$3" processor="$4" list_response job_id id_json
+  local name="$1" execute_type="$2" interval_ms="$3" processor="$4" designated="${5:-}" list_response job_id id_json
+  [[ "$designated" =~ ^[A-Za-z0-9_:.,-]*$ ]] || { echo "Invalid PowerJob worker selector" >&2; return 1; }
   list_response="$(curl -fsS --connect-timeout 5 --max-time 10 -H 'Content-Type: application/json' "${AUTH_HEADER[@]}" -H "AppId: $APP_ID" -d "{\"keyword\":\"$name\",\"index\":0,\"pageSize\":1}" "$BASE_URL/job/list")"
   job_id="$(python3 -c 'import json,sys; d=(json.load(sys.stdin).get("data") or {}).get("data") or []; print(d[0]["id"] if d else "")' <<<"$list_response")"
   id_json="null"; if [[ -n "$job_id" ]]; then id_json="$job_id"; fi
   curl -fsS --connect-timeout 5 --max-time 10 -H 'Content-Type: application/json' "${AUTH_HEADER[@]}" -H "AppId: $APP_ID" \
-    -d "{\"id\":$id_json,\"jobName\":\"$name\",\"jobDescription\":\"Pipeline generic trigger\",\"appId\":$APP_ID,\"timeExpressionType\":\"FIXED_RATE\",\"timeExpression\":\"$interval_ms\",\"executeType\":\"$execute_type\",\"processorType\":\"BUILT_IN\",\"processorInfo\":\"$processor\",\"maxInstanceNum\":0,\"concurrency\":1,\"instanceTimeLimit\":0,\"instanceRetryNum\":0,\"taskRetryNum\":0,\"maxWorkerCount\":0,\"enable\":true}" \
+    -d "{\"id\":$id_json,\"jobName\":\"$name\",\"jobDescription\":\"Pipeline generic trigger\",\"appId\":$APP_ID,\"timeExpressionType\":\"FIXED_RATE\",\"timeExpression\":\"$interval_ms\",\"executeType\":\"$execute_type\",\"processorType\":\"BUILT_IN\",\"processorInfo\":\"$processor\",\"maxInstanceNum\":0,\"concurrency\":1,\"instanceTimeLimit\":0,\"instanceRetryNum\":0,\"taskRetryNum\":0,\"maxWorkerCount\":0,\"designatedWorkers\":\"$designated\",\"enable\":true}" \
     "$BASE_URL/job/save" >/dev/null
   echo "Saved $name ($execute_type, ${interval_ms}ms)"
 }
-save_job archive-delivery-preparation STANDALONE 5000 com.powerjob.archive.worker.DeliveryPreparationProcessor
-save_job archive-task-tick BROADCAST 1000 com.powerjob.archive.worker.TaskTickProcessor
-save_job archive-delivery-rollover STANDALONE 30000 com.powerjob.archive.worker.DeliveryRolloverProcessor
+save_job archive-delivery-preparation STANDALONE 5000 com.powerjob.archive.worker.DeliveryPreparationProcessor "${POWERJOB_PREPARATION_WORKERS:-}"
+save_job archive-task-tick BROADCAST 1000 com.powerjob.archive.worker.TaskTickProcessor "${POWERJOB_EXECUTION_WORKERS:-}"
+save_job archive-delivery-rollover STANDALONE 30000 com.powerjob.archive.worker.DeliveryRolloverProcessor "${POWERJOB_ROLLOVER_WORKERS:-}"
 
 # 删除会调用已移除 Processor 的旧调度，保留 PowerJob 本身及三个新通用触发器。
 delete_legacy_job() {

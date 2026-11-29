@@ -27,7 +27,7 @@ public class IngestReportService {
         var day=now.atZone(ZoneId.of("Asia/Shanghai")).toLocalDate();
         var daily=notices.daily();
         if (complete && !day.equals(daily.date())) {
-            var reports=channels.stream().map(channel -> notices.report(channel,daily.recordId())).toList();
+            var reports=channels.stream().map(channel -> notices.report(channel,daily.recordId(),now,false)).toList();
             notices.enqueue("DAILY","daily:"+day,renderer.render("DAILY",reports,now),channels,now);
             return;
         }
@@ -37,7 +37,7 @@ public class IngestReportService {
             if (!channel.phase().equals("ACTIVE")) continue;
             boolean start=channel.lastReport()==null;
             if (!start && now.isBefore(channel.lastReport().plus(settings.getReportInterval()))) continue;
-            var report=notices.report(channel,channel.recordId());
+            var report=notices.report(channel,channel.recordId(),now,true);
             if (report.incoming()) { reports.add(report);starts|=start; }
             else notices.markReported(channel,now);
         }

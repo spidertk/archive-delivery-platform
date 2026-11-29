@@ -14,9 +14,8 @@ public class MonitorNoticeStore {
     public record Channel(long id,String key,String name,String bucket,List<Long> sourceIds,long files,long bytes,String phase,
                           Instant observed,boolean growing,Instant lastReport,long recordId) {}
     public record Change(String directory,long files,long bytes,long totalDirectories) {}
-    public record Report(Channel channel,long addedFiles,long addedBytes,long changedFiles,long changedBytes,List<Change> changes) {
-        public long incomingBytes() {return addedBytes+changedBytes;}
-        public boolean incoming() {return addedFiles+changedFiles>0;}
+    public record Report(Channel channel,long incomingObjects,long incomingBytes,List<Change> changes) {
+        public boolean incoming() {return incomingObjects>0;}
     }
     public record Daily(LocalDate date,long recordId) {}
     public record Pending(long id,String payload,int attempts) {}
@@ -44,10 +43,12 @@ public class MonitorNoticeStore {
             if (!successful.containsAll(channel.sourceIds()) || channel.phase().equals("ACTIVE")) continue;
             var state=store.state(channel.id());
             if (!channel.growing()) {
-                jdbc.update("UPDATE ingest_source SET monitor_phase='IDLE',monitor_continuous_since=NULL WHERE source_id=?",channel.id());
+                jdbc.update("UPDATE ingest_source SET monitor_phase='IDLE',monitor_continuous_since=NULL,"+
+                        "monitor_pruned_pending_objects=0,monitor_pruned_pending_bytes=0 WHERE source_id=?",channel.id());
             } else if (!channel.phase().equals("OBSERVING")) {
-                jdbc.update("UPDATE ingest_source SET monitor_phase='OBSERVING',monitor_continuous_since=?,monitor_report_record_id=coalesce(("+
-                        "SELECT min(s.record_id)-1 FROM ingest_monitor_record s JOIN ingest_source i USING(source_id) WHERE s.record_type='SAMPLE' AND s.source_id=ANY(?::bigint[]) AND s.observed_at=i.monitor_observed_at),0) WHERE source_id=?",
+                jdbc.update("UPDATE ingest_source SET monitor_phase='OBSERVING',monitor_continuous_since=?,"+
+                        "monitor_pruned_pending_objects=0,monitor_pruned_pending_bytes=0,monitor_report_record_id=greatest(monitor_report_record_id,("+
+                        "SELECT min(s.record_id)-1 FROM ingest_monitor_record s JOIN ingest_source i USING(source_id) WHERE s.record_type='SAMPLE' AND s.source_id=ANY(?::bigint[]) AND s.observed_at=i.monitor_observed_at)) WHERE source_id=?",
                         Timestamp.from(now),MonitorStore.ids(channel.sourceIds()),channel.id());
             } else if (state.continuousSince()!=null && !now.isBefore(state.continuousSince().plus(continuousPeriod))) {
                 jdbc.update("UPDATE ingest_source SET monitor_phase='ACTIVE' WHERE source_id=?",channel.id());
@@ -55,17 +56,27 @@ public class MonitorNoticeStore {
         }
     }
 
-    public Report report(Channel channel,long after) {
-        // 仅按采样游标汇总新增数据；已有目录继续进数与新目录同样展示，不读取历史目录树。
+    public Report report(Channel channel,long after,Instant now,boolean includeExpiredPending) {
+        // 进数窗口合并清理前留下的待报数量和容量。目录详情的时间界限与看板一致。
         String ids=MonitorStore.ids(channel.sourceIds());
-        long[] sums=jdbc.queryForObject("SELECT coalesce(sum(added_objects),0),coalesce(sum(added_bytes),0),coalesce(sum(changed_objects),0),coalesce(sum(changed_bytes),0) "+
-                "FROM ingest_monitor_record WHERE record_type='SAMPLE' AND source_id=ANY(?::bigint[]) AND record_id>? AND directory='' AND NOT is_baseline",
-                (rs,row)->new long[]{rs.getLong(1),rs.getLong(2),rs.getLong(3),rs.getLong(4)},ids,after);
+        long[] sums=jdbc.queryForObject("""
+                SELECT visible.objects+CASE WHEN ? THEN s.monitor_pruned_pending_objects ELSE 0 END,
+                       visible.bytes+CASE WHEN ? THEN s.monitor_pruned_pending_bytes ELSE 0 END
+                FROM ingest_source s CROSS JOIN (
+                    SELECT coalesce(sum(added_objects+changed_objects),0) AS objects,
+                           coalesce(sum(added_bytes+changed_bytes),0) AS bytes
+                    FROM ingest_monitor_record WHERE record_type='SAMPLE' AND source_id=ANY(?::bigint[])
+                      AND record_id>? AND directory='' AND NOT is_baseline AND observed_at<=?
+                ) visible WHERE s.source_id=?
+                """,(rs,row)->new long[]{rs.getLong(1),rs.getLong(2)},includeExpiredPending,includeExpiredPending,
+                ids,after,Timestamp.from(now),channel.id());
         var changes=jdbc.query("SELECT directory,sum(added_objects+changed_objects) AS files,sum(added_bytes+changed_bytes) AS bytes,count(*) OVER() AS directories "+
                 "FROM ingest_monitor_record WHERE record_type='SAMPLE' AND source_id=ANY(?::bigint[]) AND record_id>? AND directory<>'' AND NOT is_baseline "+
+                "AND observed_at BETWEEN ? AND ? "+
                 "GROUP BY directory HAVING sum(added_objects+changed_objects)>0 ORDER BY sum(added_bytes+changed_bytes) DESC,directory LIMIT 7",
-                (rs,row)->new Change(rs.getString(1),rs.getLong(2),rs.getLong(3),rs.getLong(4)),ids,after);
-        return new Report(channel,sums[0],sums[1],sums[2],sums[3],changes);
+                (rs,row)->new Change(rs.getString(1),rs.getLong(2),rs.getLong(3),rs.getLong(4)),ids,after,
+                Timestamp.from(now.minus(Duration.ofHours(IngestMonitorService.SAMPLE_RETENTION_HOURS))),Timestamp.from(now));
+        return new Report(channel,sums[0],sums[1],changes);
     }
 
     public Daily daily() {
@@ -78,15 +89,17 @@ public class MonitorNoticeStore {
     public void markReported(Channel channel,Instant now) {
         // 先将未报告尾量与窗口游标同事务入队，再根据本轮是否进数决定保留或关闭小时窗口。
         jdbc.update("UPDATE ingest_source SET monitor_phase=?,monitor_last_report_at=?,monitor_continuous_since=CASE WHEN ? THEN monitor_continuous_since ELSE NULL END,"+
-                "monitor_report_record_id=(SELECT coalesce(max(record_id),0) FROM ingest_monitor_record WHERE record_type='SAMPLE' AND source_id=ANY(?::bigint[])) WHERE source_id=?",
+                "monitor_pruned_pending_objects=0,monitor_pruned_pending_bytes=0,monitor_report_record_id=greatest(monitor_report_record_id,"+
+                "(SELECT max(record_id) FROM ingest_monitor_record WHERE record_type='SAMPLE' AND source_id=ANY(?::bigint[]))) WHERE source_id=?",
                 channel.growing()?"ACTIVE":"IDLE",channel.growing()?Timestamp.from(now):null,channel.growing(),MonitorStore.ids(channel.sourceIds()),channel.id());
     }
 
     public void enqueue(String kind,String key,String payload,List<Channel> channels,Instant now) {
-        // 一个逻辑通知保存来源 ID 数组及日报游标；不再有独立游标表或消息渠道关系表。
+        // 采样清理可能暂时清空历史，通知水位至少保持上一个有效水位。
         List<Long> ids=channels.stream().flatMap(channel->channel.sourceIds().stream()).distinct().sorted().toList();
         jdbc.update("INSERT INTO ingest_monitor_notification(event_type,report_key,payload,source_ids,report_day,record_watermark,created_at,next_attempt_at) "+
-                "VALUES(?,?,?::jsonb,?::bigint[],?,(SELECT coalesce(max(record_id),0) FROM ingest_monitor_record WHERE record_type='SAMPLE'),?,?)",
+                "VALUES(?,?,?::jsonb,?::bigint[],?,greatest(0,(SELECT max(record_id) FROM ingest_monitor_record WHERE record_type='SAMPLE'),"+
+                "(SELECT max(record_watermark) FROM ingest_monitor_notification)),?,?)",
                 kind,key,payload,MonitorStore.ids(ids),kind.equals("DAILY")?now.atZone(ZoneId.of("Asia/Shanghai")).toLocalDate():null,Timestamp.from(now),Timestamp.from(now));
     }
     public List<Pending> next(Instant now) {

@@ -1,6 +1,5 @@
 package com.powerjob.archive.core.repository;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.powerjob.archive.core.domain.BatchPackage;
 import com.powerjob.archive.core.domain.DeliveryBatchItem;
 import com.powerjob.archive.core.domain.SourceData;
@@ -49,10 +48,12 @@ public class DeliveryBatchRepository {
                 sourceMapper, batchDeliveryId, newFileName);
     }
 
-    public int assign(long batchDeliveryId, String newFileName, long deliveryId) {
+    /** 只领取与规划归属一致的行，调用方在父批次锁内验证整包行数并回滚不完整领取。 */
+    public int assign(long batchDeliveryId, String newFileName, long deliveryId, long entityId, String workerGroup) {
         return jdbc.update("UPDATE delivery_batch SET delivery_id=?,status='PROCESSING',started_at=COALESCE(started_at,now()) " +
-                "WHERE batch_delivery_id=? AND new_file_name=? AND delivery_id IS NULL AND status='PLANNED'",
-                deliveryId, batchDeliveryId, newFileName);
+                "WHERE batch_delivery_id=? AND new_file_name=? AND delivery_entity_id=? AND worker_group=? " +
+                "AND delivery_id IS NULL AND status='PLANNED'",
+                deliveryId, batchDeliveryId, newFileName, entityId, workerGroup);
     }
 
     public List<DeliveryBatchItem> byBatch(long batchDeliveryId) {

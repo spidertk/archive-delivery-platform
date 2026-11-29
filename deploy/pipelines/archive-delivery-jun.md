@@ -41,13 +41,13 @@
     },
     "oss.upload": {
       "enabled": true,
-      "configSchema": {"type": "object", "required": ["endpoint", "bucket", "accessKeyId", "accessKeySecret"]},
+      "configSchema": {"type": "object", "required": ["endpoint", "bucket", "accessKeyId", "accessKeySecret"], "properties": {"useFtpFileName": {"type": "boolean", "description": "使用任务已分配的 FTP 实体日序号作为 OSS 对象名，前缀按日期、厂商和实体隔离"}}},
       "inputContract": {"type": "object"},
       "outputContract": {"type": "object"}
     },
     "ftp.download-verify": {
       "enabled": true,
-      "configSchema": {"type": "object", "required": ["scriptPath", "deliveryEntityFrom", "ftpCredential"], "properties": {"cleanupOtherDeliveryDates": {"type": "boolean", "description": "仅保留直属 FTP 根下本次任务交付日期目录"}}},
+      "configSchema": {"type": "object", "required": ["scriptPath", "deliveryEntityFrom", "ftpCredential"]},
       "inputContract": {"type": "object"},
       "outputContract": {"type": "object"}
     }
@@ -108,7 +108,8 @@
       "config": {
         "endpoint": "https://oss-ap-southeast-1-internal.aliyuncs.com",
         "bucket": "sg-storage-20261013-6vmlk",
-        "prefix": "{accountName}/{deliveryDate}-{deliveryBatch}-{accountName}",
+        "prefix": "{accountName}/{deliveryDate}-{deliveryBatch}-{accountName}/{providerCode}/{entityCode}",
+        "useFtpFileName": true,
         "accessKeyId": "replace-access-key",
         "accessKeySecret": "replace-secret"
       }
@@ -123,7 +124,6 @@
         "scriptPath": "ftp_download_verify.py",
         "deliveryEntityFrom": "TASK",
         "remotePathTemplate": "{deliveryDate}",
-        "cleanupOtherDeliveryDates": true,
         "ftpCredential": {
           "june": "replace-ftp-password",
           "june-1": "replace-ftp-password",
@@ -142,16 +142,27 @@
   "caseId": "archive-delivery-jun",
   "pipelineCode": "archive-delivery",
   "ossUri": "oss://sg-storage-20261013-6vmlk/internal/gpt-sse-wire-fix-20261112-v1/products/",
-  "description": "从 archive-batch 已规划的同名单元消费真实来源包，独立核对源、目标 OSS 和 FTP 文件事实。",
+  "description": "消费 archive-batch 预规划的真实来源包，独立核对两组 OSS 与 FTP 成品同名及实际文件事实。",
   "targets": [
     {
-      "targetCount": 100,
+      "targetCount": 50,
       "vendorCode": "alibaba",
       "entityCode": "jun-2",
       "accountName": "root",
       "workerGroup": "group1",
       "host": "ftp-june",
       "hostRoot": "/srv/maas-sftp/maasData/archive/june-2",
+      "port": 21,
+      "rootPath": "/"
+    },
+    {
+      "targetCount": 50,
+      "vendorCode": "alibaba",
+      "entityCode": "jun",
+      "accountName": "root",
+      "workerGroup": "group2",
+      "host": "replace-ftp-host",
+      "hostRoot": "/srv/maas-sftp/maasData/archive/june",
       "port": 21,
       "rootPath": "/"
     }
@@ -168,7 +179,7 @@
       "oss.upload",
       "ftp.download-verify"
     ],
-    "externalChecks": ["SOURCE_GET", "TARGET_GET", "FTP_GET", "SIZE_SHA", "NO_PARTIAL"]
+    "externalChecks": ["SOURCE_GET", "TARGET_GET", "FTP_GET", "SIZE_SHA", "NO_PARTIAL", "OSS_FTP_SAME_NAME"]
   }
 }
 ```
@@ -179,3 +190,7 @@
 - 本地是否使用相同定义完成逻辑验证，未访问真实 OSS/FTP。
 - 生产是否独立验证 SOURCE_GET、TARGET_GET、FTP_GET、SIZE_SHA 和 NO_PARTIAL。
 - 是否保留实际 deliveryId/taskId、PipelineVersion、外部 URI、size/SHA 和证据目录。
+
+FTP 日期清理同时受节点的北京时间 07:00 时窗约束：07:00 前只正常交付、保持同机锁并前移日期水位，保留其他日期供下载；07:00 后才删除其他合法日期目录。非日期目录及 OSS 历史保留，旧日期重试不能清理较新日期。
+
+本次 FTP 约束：每台 FTP 当日各自从 1 跨提交累计（不是两台共享序列），单台所有目录实际文件及在途最多 6000；包来源不重复。保留原始顺序和包边界，仅经已排空校验后的运维入口调整未领取包归属。编号修正逐包真实 GET/SHA，历史 Pipeline 和节点结果不改。

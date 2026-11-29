@@ -27,7 +27,7 @@ skipped、fake、PowerJob 绿色实例和数据库直写均不算交付通过。
 
 ## jun-2 稳定性边界
 
-同组 claim 的容量检查和认领通过 PG 事务 advisory lock 串行化。FTP 节点同机共享 retentionRoot，跨日期清理等待在途传输；独立 RealExternalVerificationTest 固定关闭清理策略，只复核现存文件。小内存机器对 JVM 设置可配置 heap 上限，并持续采集节点耗时、swap、RSS、磁盘及失败重试。
+同组 claim 的容量检查和认领通过 PG 事务 advisory lock 串行化。同机上传共用 FTP 账户锁与本包容量预留；独立 RealExternalVerificationTest 仅回验现存文件。小内存机器对 JVM 设置可配置 heap 上限，并持续采集节点耗时、swap、RSS、磁盘及失败重试。
 
 独立外部验收必须调用 FTP 脚本 `--verify-only`；目标缺失或 SHA 不符立即失败，不允许补传文件后宣告通过。
 
@@ -38,3 +38,9 @@ skipped、fake、PowerJob 绿色实例和数据库直写均不算交付通过。
 生产入口的独立验收容器使用上限 2 GiB 的 `/tmp` tmpfs，容纳八路各不超过 100 MiB 的目标 OSS 临时副本，降低根盘 IO；TARGET_GET 仍真实完整下载、核对 size/SHA，再由 FTP 只读独立回验。Worker 节点工作目录和成品位置不变，性能提升以本次完整验收耗时实测为准。
 
 当用户授权低磁盘优先保障当日交付时，生产入口显式启用 PROD_EVICT_VERIFIED_SOURCE_CACHE=true，可回收本次已验收、无已建未完成任务引用的源缓存，即使旧批次还有未消费规划引用；本批次未交付来源仍保护。Worker 缺缓存按原事实回退真实 OSS，size/SHA 约束不变，回收不修改 locator 或租约。
+
+跨机 Worker 必须使用实际可达的私网外部地址与独立端口，并设置 POWERJOB_WORKER_TAG=worker_group。通用广播指定 group1,group2 标签，排除旧容器内网地址与非本次执行组；准备触发固定到 jun，可重复调度但由 BatchPreparationLease 排他。
+
+真实外部检查以任务 ftp_file_name 核对 FTP 下载名称。OSS 上传配置 useFtpFileName=true 时，另外确认真实 OSS 对象 basename 与 FTP 一致，并按实际 URI 独立 GET 校验 size/SHA。批次和 manifest 继续使用 canonical new_file_name，历史 Pipeline 按其绑定配置复核。
+
+独立验收在通过所有断言后输出 REAL VERIFY TIMING，记录验收墙钟与三类真实 GET 的并行耗时总和。总和用于定位阶段耗时，不能相加推算整波墙钟。启动镜像和运行容器单独计时，全部随验收日志参与收据 SHA。

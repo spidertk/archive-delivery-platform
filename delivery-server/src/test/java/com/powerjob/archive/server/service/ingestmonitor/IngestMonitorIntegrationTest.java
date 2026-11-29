@@ -58,8 +58,10 @@ class IngestMonitorIntegrationTest {
         assertEquals(1,Flyway.configure().dataSource(dataSource).schemas("archive_delivery").target("28").load().migrate().migrationsExecuted);
         String markdown="{\"msgtype\":\"markdown\",\"markdown\":{\"content\":\"preserved V28 summary\"}}";
         jdbc.update("INSERT INTO ingest_monitor_notification(event_type,report_key,payload,source_ids,report_day,record_watermark,created_at,next_attempt_at,sent_at) VALUES('DAILY','daily:2026-11-23',?::jsonb,?::bigint[],'2026-11-23',0,?,?,?)".replace("record_watermark","sample_watermark"),markdown,MonitorStore.ids(List.of(existing)),java.sql.Timestamp.from(BASE),java.sql.Timestamp.from(BASE),java.sql.Timestamp.from(BASE));
+        assertEquals(1,Flyway.configure().dataSource(dataSource).schemas("archive_delivery").target("29").load().migrate().migrationsExecuted);
+        // 单独核验 V29 的监控归并，再装载应用使用的当前模式供下方业务夹具使用。
         var flyway=Flyway.configure().dataSource(dataSource).schemas("archive_delivery").load();
-        assertEquals(1,flyway.migrate().migrationsExecuted);assertEquals(0,flyway.migrate().migrationsExecuted);
+        flyway.migrate();assertEquals(0,flyway.migrate().migrationsExecuted);
         assertEquals(2,jdbc.queryForObject("SELECT count(*) FROM information_schema.tables WHERE table_schema='archive_delivery' AND table_name LIKE 'ingest_monitor_%'",Integer.class));
         assertEquals(2,jdbc.queryForObject("SELECT monitor_object_count FROM ingest_source WHERE source_id=?",Integer.class,existing));
         assertEquals(2,jdbc.queryForObject("SELECT count(*) FROM ingest_monitor_notification WHERE event_type='HISTORY' AND sent_at IS NOT NULL AND cardinality(source_ids)=1",Integer.class));
@@ -248,6 +250,66 @@ class IngestMonitorIntegrationTest {
         assertThrows(Exception.class,()->store.transaction(()->jdbc.update("INSERT INTO ingest_monitor_record(source_id,size_bytes,record_type,object_key) VALUES(?,1,'OBJECT','invalid')",source.id())));
     }
 
+    @Test void expiredSamplesRollUpWithoutLosingObjectsOrThe24HourBoundary() {
+        // 两个同渠道范围中，一个范围已超过 24 小时未更新。趋势仍包含它的存量，累计进数保持原口径。
+        source=createScope("shared/active/");
+        var sibling=createScope("shared/still/");
+        observe(sibling,0,Map.of("file",20L));
+        observe(source,0,Map.of("stock/file",10L));
+        observe(source,1,Map.of("stock/file",10L,"old/file",20L));
+        observe(source,2,Map.of("stock/file",10L,"old/file",20L,"fresh/file",30L));
+        var cutoff=at(2);
+        var now=cutoff.plus(Duration.ofHours(24));
+        store.pruneSamples(cutoff);
+        assertEquals(0,store.pruneSamples(cutoff));
+
+        var ids=MonitorStore.ids(List.of(source.id(),sibling.id()));
+        assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM ingest_monitor_record WHERE source_id=ANY(?::bigint[]) "+
+                "AND record_type='SAMPLE' AND observed_at<?",Integer.class,ids,java.sql.Timestamp.from(cutoff)));
+        assertEquals(2,jdbc.queryForObject("SELECT count(*) FROM ingest_monitor_record WHERE source_id=ANY(?::bigint[]) "+
+                "AND record_type='SAMPLE' AND observed_at=?",Integer.class,ids,java.sql.Timestamp.from(cutoff)));
+        assertEquals(4,jdbc.queryForObject("SELECT count(*) FROM ingest_monitor_record WHERE source_id=ANY(?::bigint[]) "+
+                "AND record_type='OBJECT'",Integer.class,ids));
+        var trend=store.trend(source.id(),cutoff,now).get(0);
+        assertEquals(4,((Number)trend.get("objectCount")).intValue());
+        assertEquals(80,((Number)trend.get("sizeBytes")).intValue());
+        assertEquals(30,((Number)trend.get("addedBytes")).intValue());
+        var channel=dashboard.channels(now).stream().filter(row->row.get("channelKey").equals(source.key())).findFirst().orElseThrow();
+        assertEquals(BASE.toString(),channel.get("monitoringSince"));
+        assertEquals(50,((Number)channel.get("incomingTotalBytes")).intValue());
+        assertEquals(0,((Number)channel.get("incomingTodayBytes")).intValue());
+        assertEquals(List.of("active/fresh/"),store.changes(source.id(),cutoff,200).stream().map(row->row.get("directory")).toList());
+    }
+
+    @Test void expiredUnreportedGrowthIsCarriedOnceAndCursorStaysMonotonic() {
+        // 活跃渠道超过保留期才重新成功扫描时，仍补报旧尾量。已过期目录详情按 24 小时规则退出。
+        Map<String,Long> files=new HashMap<>();
+        observe(source,0,files);finish(BASE,source);
+        for (int minute=1;minute<=31;minute++) {
+            files.put("arrivals/"+minute,10L);
+            observe(source,minute,files);finish(at(minute),source);
+        }
+        assertEquals(1,count("ACTIVE"));
+        long watermark=store.state(source.id()).reportRecordId();
+        files.put("expired-tail/file",2_000_000_000L);
+        observe(source,32,files);
+        store.pruneSamples(at(33));
+        assertEquals(2_000_000_000L,jdbc.queryForObject("SELECT monitor_pruned_pending_bytes FROM ingest_source WHERE source_id=?",
+                Long.class,source.id()));
+
+        int nextMinute=33+24*60;
+        observe(source,nextMinute,files);
+        finish(at(nextMinute),source);finish(at(nextMinute).plusSeconds(1),source);
+        assertEquals(1,count("HOURLY"));
+        assertTrue(payload("HOURLY").contains("2.00 GB"));
+        assertFalse(payload("HOURLY").contains("expired-tail"));
+        assertEquals(0L,jdbc.queryForObject("SELECT monitor_pruned_pending_bytes FROM ingest_source WHERE source_id=?",
+                Long.class,source.id()));
+        assertTrue(store.state(source.id()).reportRecordId()>=watermark);
+        finish(at(nextMinute+60),source);
+        assertEquals(1,count("HOURLY"));
+    }
+
     @Test void destinationTotalsDeduplicateRetriesAndUseFirstSuccessfulDay() {
         // 仅临时测试库构造成功上传事实；同 URI 重试不移到今天，失败节点不计入目标桶总量。
         observe(source,0,Map.of());
@@ -258,7 +320,7 @@ class IngestMonitorIntegrationTest {
         long data=jdbc.queryForObject("INSERT INTO source_data(delivery_id,original_file_name,original_locator,size_bytes,token_count,sha256,unique_key,artifact) VALUES(?,'test.tar.gz','{\"sourceUri\":\"oss://test/file\",\"sourceVersion\":\"1\"}',1,1,?,?,?::jsonb) RETURNING data_id",Long.class,batch,sha,sha,artifact);
         jdbc.update("INSERT INTO delivery_batch(batch_delivery_id,data_id,delivery_batch,original_file_name,new_file_name,source_seq,delivery_entity_id,entity_code,worker_group,delivery_id) SELECT delivery_id,?,delivery_batch,'test.tar.gz','test.tar.gz',1,?,'test','group1',delivery_id FROM delivery_submit WHERE delivery_id=?",data,entity,batch);
         String artifacts="[{\"dataId\":"+data+",\"sourceArtifact\":"+artifact+"}]";
-        long task=jdbc.queryForObject("INSERT INTO delivery_task(delivery_id,delivery_entity_id,entity_code,worker_group,delivery_date,cutoff_at,new_file_name,current_node_id,artifacts) VALUES(?,?,'test','group1','2026-11-22',now()+interval '1 day','test.tar.gz','targetUpload',?::jsonb) RETURNING task_id",Long.class,batch,entity,artifacts);
+        long task=jdbc.queryForObject("INSERT INTO delivery_task(delivery_id,delivery_entity_id,entity_code,worker_group,delivery_date,cutoff_at,new_file_name,ftp_file_name,current_node_id,artifacts) VALUES(?,?,'test','group1','2026-11-22',now()+interval '1 day','test.tar.gz','test.tar.gz','targetUpload',?::jsonb) RETURNING task_id",Long.class,batch,entity,artifacts);
         String payload="{\"uri\":\"oss://target-bucket/test.tar.gz\",\"sizeBytes\":1073741824}";
         for (int attempt=1;attempt<=3;attempt++) jdbc.update("INSERT INTO delivery_node(delivery_id,task_id,original_file_name,new_file_name,node_id,node_type,stage_code,attempt,fence,status,output_locator,finished_at) VALUES(?,?,'test.tar.gz','test.tar.gz','targetUpload','oss.upload','targetUpload',?,1,'SUCCEEDED',?::jsonb,?)",batch,task,attempt,payload,java.sql.Timestamp.from(attempt==1?BASE.minusSeconds(36000):BASE));
         jdbc.update("INSERT INTO delivery_node(delivery_id,task_id,original_file_name,new_file_name,node_id,node_type,stage_code,attempt,fence,status,output_locator,finished_at) VALUES(?,?,'test.tar.gz','test.tar.gz','failed','oss.upload','targetUpload',1,1,'FAILED','{\"uri\":\"oss://target-bucket/failed.tar.gz\",\"sizeBytes\":999}',?)",batch,task,java.sql.Timestamp.from(BASE));

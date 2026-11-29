@@ -18,9 +18,11 @@ CLI_OVERRIDES=(
   "PROD_SUBMISSION_COUNT=${PROD_SUBMISSION_COUNT:-}"
   "PROD_DELIVER_ALL=${PROD_DELIVER_ALL:-}"
   "PROD_BATCH_WAVE_SIZE=${PROD_BATCH_WAVE_SIZE:-}"
+  "PROD_ADAPTIVE_WAVES=${PROD_ADAPTIVE_WAVES:-}"
   "PROD_EVICT_VERIFIED_SOURCE_CACHE=${PROD_EVICT_VERIFIED_SOURCE_CACHE:-}"
   "PROD_VERIFY_ALLOW_CLEANED_WORK=${PROD_VERIFY_ALLOW_CLEANED_WORK:-}"
   "PROD_PIPELINE_OBSERVATION_SECONDS=${PROD_PIPELINE_OBSERVATION_SECONDS:-}"
+  "PROD_PLAN_ONLY=${PROD_PLAN_ONLY:-}"
 )
 set -a
 source deploy/.env
@@ -33,7 +35,9 @@ done
 # 旧受控配置未声明 profile 时保持 jun 内置 FTP；显式空值表示复用已有外部 FTP。
 if [[ -z "${COMPOSE_PROFILES+x}" ]]; then export COMPOSE_PROFILES=embedded-ftp; fi
 PIPELINE_CASE="${PIPELINE_CASE:-archive-batch-jun}"
-eval "$(python3 scripts/pipeline_registry.py env "$PIPELINE_CASE")"
+# 缺少生产目标地址时，先退出，再执行任何服务或业务操作。
+REGISTRY_ENV="$(python3 scripts/pipeline_registry.py env "$PIPELINE_CASE")"
+eval "$REGISTRY_ENV"
 COMPOSE=(docker compose -f deploy/docker-compose.production.yml --env-file deploy/.env)
 NETWORK="${COMPOSE_PROJECT_NAME:?COMPOSE_PROJECT_NAME is required}_default"
 DATA_VOLUME="${COMPOSE_PROJECT_NAME}_archive_data"
@@ -57,7 +61,8 @@ wait_flyway() {
   local expected="$1" version
   for attempt in $(seq 1 90); do
     version="$(flyway_version)"
-    [[ "$version" == "$expected" ]] && return 0
+    # 该版本是最低验收门槛，已成功应用更高版本的生产库仍可正常续交。
+    if [[ "$version" =~ ^[0-9]+$ ]] && (( version >= expected )); then return 0; fi
     [[ "$attempt" -lt 90 ]] || { echo "Flyway did not reach V$expected; current V$version" >&2; return 1; }
     sleep 2
   done
@@ -65,7 +70,9 @@ wait_flyway() {
 
 run_external_test() {
   local mode="$1" delivery_id="${2:-}" expected_tasks="${4:-$PROD_TARGET_COUNT}"
-  docker build -t archive-delivery-maven:test -f deploy/Dockerfile.test deploy >/dev/null
+  local build_started=$SECONDS container_started
+  docker build -t archive-delivery-maven:test -f deploy/Dockerfile.test deploy >/dev/null || return $?
+  container_started=$SECONDS
   # 独立验收的目标 OSS 副本只需短期供 FTP 校验读取；有界 tmpfs 避免反复写业务根盘。
   # jun-2 八路验收最多同时持有八个 100 MiB 包，2 GiB 包含运行临时文件余量，不改变真实 GET/SHA。
   docker run --rm --network "$NETWORK" --tmpfs /tmp:rw,nosuid,nodev,exec,size=2g \
@@ -80,13 +87,18 @@ run_external_test() {
     -e ARCHIVE_DB_USER="$ARCHIVE_DB_USER" -e ARCHIVE_DB_PASSWORD="$ARCHIVE_DB_PASSWORD" \
     -v "$ROOT":/workspace -v "$HOME/.m2":/root/.m2 -v "$DATA_VOLUME":/data:ro -w /workspace \
     archive-delivery-maven:test mvn -q -pl delivery-worker -am -Dsurefire.failIfNoSpecifiedTests=false \
-    "-Dtest=RealExternalVerificationTest#$3" test
+    "-Dtest=RealExternalVerificationTest#$3" test || return $?
+  # 保留 Docker/Maven 的失败退出码；计时只用于分析整波独立回验等待。
+  if [[ "$mode" == ARCHIVE_REAL_E2E ]]; then
+    printf 'REAL VERIFY RUNTIME imageBuildSeconds=%s containerSeconds=%s\n' \
+      "$((container_started-build_started))" "$((SECONDS-container_started))"
+  fi
 }
 
 if [[ "${PROD_USE_PUBLISHED_PIPELINES:-false}" == "true" ]]; then
   # 已规划批次的运维续跑复用运行服务和已发布版本，仍要求健康、迁移与真实外部预检。
   wait_api
-  wait_flyway 29
+  wait_flyway 30
   curl -fsSI --connect-timeout 3 --max-time 5 http://127.0.0.1:7700 >/dev/null
   python3 scripts/pipeline_registry.py materialize archive-delivery-jun
 else
@@ -101,7 +113,7 @@ if [[ "${PROD_REUSE_SERVICES:-false}" == "true" ]]; then
 else
   "${COMPOSE[@]}" up -d --build --remove-orphans
 fi
-wait_flyway 29
+wait_flyway 30
 "${COMPOSE[@]}" up -d --no-build
 wait_api
 if [[ "${ARCHIVE_BOOTSTRAP_POWERJOB:-true}" == "true" ]]; then
@@ -151,12 +163,30 @@ if ((PACKAGES < EXPECTED_TOTAL)); then
 fi
 curl -fsS --connect-timeout 5 --max-time 20 "$API/delivery-batches/$BATCH_ID/packages" -o "$EVIDENCE_DIR/batch-packages-planned.json"
 
+# 跨机协调仍由登记入口完成真实预检与批次规划，交付和独立验收另按各组本机卷执行。
+if [[ "${PROD_PLAN_ONLY:-false}" == "true" ]]; then
+  printf 'PRODUCTION PLAN READY batchDeliveryId=%s evidence=%s (delivery not yet verified)\n' "$BATCH_ID" "$EVIDENCE_DIR"
+  exit 0
+fi
+
+# 多机 manifest 保留在各自执行卷；必须由跨机协调器逐组在真实主机验收，禁止套用单机收尾。
+python3 - <<'PY'
+import json
+targets=json.load(open('deploy/golden-case.json'))['targets']
+if len({target['workerGroup'] for target in targets}) > 1:
+    raise SystemExit('Multiple worker groups require PROD_PLAN_ONLY=true and production-dual-worker.py; no delivery was submitted')
+PY
+
 # 全量续跑仍经过同一生产发布和真实预检；逐批外部验收后仅回收本批已验证的可重建副本。
 if [[ "${PROD_DELIVER_ALL:-false}" == "true" ]]; then
   export ROOT NETWORK DATA_VOLUME
   export PROD_DELIVERY_DATE="$DELIVERY_DATE" PROD_DELIVERY_BATCH="$DELIVERY_BATCH"
   export -f run_external_test
-  python3 scripts/production-remaining.py "$BATCH_ID" "$EVIDENCE_DIR/full" --wave-size "${PROD_BATCH_WAVE_SIZE:-100}"
+  wave_args=()
+  if [[ "${PROD_ADAPTIVE_WAVES:-false}" == "true" ]]; then
+    wave_args+=(--adaptive-waves)
+  fi
+  python3 scripts/production-remaining.py "$BATCH_ID" "$EVIDENCE_DIR/full" --wave-size "${PROD_BATCH_WAVE_SIZE:-100}" "${wave_args[@]}"
   exit 0
 fi
 
@@ -174,6 +204,11 @@ PY
   DELIVERY_ID="$("${COMPOSE[@]}" exec -T postgres psql -U "$ARCHIVE_DB_USER" -d archive_delivery -Atc \
     "SELECT delivery_id FROM archive_delivery.delivery_submit WHERE batch_delivery_id=$BATCH_ID AND submission_type='BATCH_SUBMIT' ORDER BY delivery_id OFFSET $((SUBMISSION - 1)) LIMIT 1")"
   if [[ -z "$DELIVERY_ID" ]]; then
+    # 实际提交前按业务日处理旧 FTP 候选，已有提交直接进入恢复与验收。
+    if [[ "$(jq -r '.targets[0].vendorCode' "$SUBMIT_JSON")" == "alibaba" ]]; then
+      target_entity="$(jq -er '.targets[0].entityCode' "$SUBMIT_JSON")"
+      bash scripts/production-ftp-maintenance.sh "$target_entity" "$DELIVERY_DATE" "$EVIDENCE_DIR/ftp-date-maintenance"
+    fi
     curl -fsS --connect-timeout 5 --max-time 20 -H 'Content-Type: application/json' \
       --data-binary "@$SUBMIT_JSON" "$API/deliveries" -o "$EVIDENCE_DIR/submit-response-${SUBMISSION}.json"
     DELIVERY_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["deliveryId"])' < "$EVIDENCE_DIR/submit-response-${SUBMISSION}.json")"
@@ -196,7 +231,21 @@ import json, sys
 summary = json.loads(sys.argv[1])
 assert summary['deliveryStatus'] == 'DELIVERED' and summary['succeeded'] == int(sys.argv[2]), summary
 PY
-  run_external_test ARCHIVE_REAL_E2E "$DELIVERY_ID" verifyRealDelivery "$TARGET_COUNT" | tee "$EVIDENCE_DIR/external-verification-${SUBMISSION}.log"
+  run_external_test ARCHIVE_REAL_E2E "$DELIVERY_ID" verifyRealDelivery "$TARGET_COUNT" | \
+    tee "$EVIDENCE_DIR/external-verification-${SUBMISSION}.log" "$EVIDENCE_DIR/external-${DELIVERY_ID}.log"
+  # 黄金用例同样在真实回验后归还执行机的下载空间；OSS/FTP 成品继续参与后续目录复核。
+  python3 - "$DELIVERY_ID" "$TARGET_COUNT" "$BATCH_ID" "$EVIDENCE_DIR" "$DATA_VOLUME" <<'PY'
+import importlib.util, pathlib, shutil, subprocess, sys
+spec = importlib.util.spec_from_file_location('production_remaining', 'scripts/production-remaining.py')
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+delivery, expected, batch = map(int, sys.argv[1:4])
+evidence = pathlib.Path(sys.argv[4])
+volume = pathlib.Path(subprocess.check_output(
+    ['docker', 'volume', 'inspect', '--format', '{{.Mountpoint}}', sys.argv[5]], text=True, timeout=20).strip())
+runner.record_verified_delivery(delivery, expected, evidence)
+runner.cleanup(delivery, batch, evidence, volume, include_sources=shutil.disk_usage(volume).free < 75 * 1024**3)
+PY
   curl -fsS --connect-timeout 5 --max-time 15 "$API/deliveries/$DELIVERY_ID" -o "$EVIDENCE_DIR/delivery-api-${SUBMISSION}.json"
   curl -fsS --connect-timeout 5 --max-time 15 "$API/deliveries/$DELIVERY_ID/tasks" -o "$EVIDENCE_DIR/tasks-api-${SUBMISSION}.json"
 done

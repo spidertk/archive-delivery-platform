@@ -22,9 +22,15 @@
 
 `V25__batch_delivery_baseline.sql` 创建当前模型并将已有 V24 任务关系迁入 delivery_batch。最终模型不存在 delivery_mapping 和 metadata_ids，不保留旧运行时分支。
 
+`V31__unique_batch_source.sql` 约束同一 BATCH_CREATE 与来源 SHA 对应的 data_id 唯一。新规划遇到重复来源字节会停止；领取在父批次锁内校验整个计划包的 FTP 实体及执行组归属，任一行不匹配都回滚。
+
+`V32__delivery_success_notification_receipt.sql` 建立 API 手动发送的企业微信回执和短时占位，唯一键为业务日期区间与成功任务集合摘要。表由 API 使用，Worker 与投影继续沿现有批次血缘推进，只有真实机器人确认才能写回执。
+
 ## 来源监控迁移
 
-V26→V28 为已发布的历史迁移。最新 V29 将 object 快照合入原 sample 并重命名为 ingest_monitor_record，直接 DROP 旧 object；最终只有 record/notification 两张监控表，无兼容视图。record_type 以 CHECK 和部分索引区分当前 OBJECT 与历史 SAMPLE，保留既有采样 ID、状态、通知及真实 ACK。来源窗口和通知日报游标改用 record_id 命名且只读取 SAMPLE。渠道按桶下第一级目录自动推导，同桶一级目录归并但保留业务 source_id/原始 oss_uri。JSONB 当前原生卡片只能链接受控 /monitor，只读历史正文/Markdown/卡片均保留，交付血缘不变。
+V26→V28 为已发布的历史迁移。监控迁移 V29 将 object 快照合入原 sample 并重命名为 ingest_monitor_record，直接 DROP 旧 object；最终只有 record/notification 两张监控表，无兼容视图。record_type 以 CHECK 和部分索引区分当前 OBJECT 与历史 SAMPLE，保留既有采样 ID、状态、通知及真实 ACK。来源窗口和通知日报游标改用 record_id 命名且只读取 SAMPLE。渠道按桶下第一级目录自动推导，同桶一级目录归并但保留业务 source_id/原始 oss_uri。JSONB 当前原生卡片只能链接受控 /monitor，只读历史正文/Markdown/卡片均保留，交付血缘不变。
+
+V33 只添加采样过期索引和 `ingest_source` 的归并列。迁移先保留现有行，API 的监控轮次再按滚动 24 小时原子归并和清理 `SAMPLE`。
 
 ## 验证
 
@@ -36,4 +42,20 @@ V26→V28 为已发布的历史迁移。最新 V29 将 object 快照合入原 sa
 
 ## FTP 与容量边界
 
-FtpNodeConfig.cleanupOtherDeliveryDates 由不可变节点控制，Java 传入任务 deliveryDate 与同机共享 retentionRoot。FTP 上传用 .partial，完整下载 size/SHA 核验后原子改名；旧日期重试不得清理较新日期。claimNext 在同组事务 advisory lock 内检查机器容量并认领，避免多个 Worker 并发超额；锁不替代租约和 fence。
+FTP 节点配置只管理传输定位与凭据。Java 将任务的 deliveryDate 和同组共享锁路径传给 Python；历史版本的路径模板仍生效。上传按日期容量保护并只处理当前包。claimNext 在同组事务 advisory lock 内认领，锁不替代租约和 fence。
+
+FTP 下载保护窗口内遇到须等待清理的暂存，脚本返回 DOWNLOAD_WINDOW_WAIT，NodeHandler 转为当前节点 WAITING，使用距 07:00 的有界轮询间隔。等待 locator 仅保存 schemaVersion、nodeId、status，不形成成功产物或消耗错误重试次数。
+
+实体 FTP 地址修复通过 DeliveryEntityService.updateEndpoint：仅允许严格非 Secret locator，以旧 locator 作并发条件；短事务锁提交表后锁实体，禁止存在任何未完成任务时切换地址，账户、业务键和 worker_group 不变。
+
+交付截止统一为交付日次日的 Pipeline deliveryCutoffTime，包括跨日新任务；不能生成已到期的新任务而反复跨日。批次原始交付日不可变，原 cutoff 后可按后续日期提交剩余规划包；来源必须完全匹配，禁止提前切日或日期回退。
+
+BatchPreparationLease 使用 PG 非阻塞会话 advisory 锁保证同一 BATCH_CREATE 只有一个下载/规划执行者，重复 PowerJob 实例立即退出。会话只占一个连接，不持父批次行锁或长事务；断连及异常释放，取得锁后重新读取发现完成事实。
+
+2026-11-26 用户澄清：V30 将 FTP 实际文件名和实体/日序号从批次包名分离，实体内跨批次原子累计；跨实体各自从 1 开始，批次血缘继续使用 new_file_name。历史文件不在迁移中改名；实物修正另留 GET/SHA 审计。
+
+新版 OSS 上传节点通过 useFtpFileName 使用同一任务的 ftp_file_name，prefix 必须含交付日以及独立的厂商、实体路径段。跨日重分配渠道名时，同名模式必须重新执行 OSS 上传。历史节点配置未设置该字段时仍使用 new_file_name 生成 OSS 对象键。批次消费、来源关联和本地包名继续使用 canonical 名。
+
+BatchRedistributionService 在父单锁内拒绝在途提交，仅改未领取整包归属，不改变包边界/源顺序；按未处理字节平衡并检查每 FTP 日任务上限6000。BATCH_REDISTRIBUTED 事件 payload 白名单 schemaVersion/policyPipelineVersionId/packageCount/deliveryDate/reason/allocations[entityCode,workerGroup,packageCount,sourceBytes]。FtpNamingService 仅接纳逐包真实回验收据并改渠道别名，不改节点结果或交付状态；FTP_NAMES_RECONCILED payload 白名单 schemaVersion/proofSha256/deliveryDate/fileCount/reason。
+
+命名分配先持父批次锁，再持日期命名 advisory 锁（730013）和实体日期计数行锁；多目标提交不会因实体顺序不同交叉死锁，编号仍按实体独立。

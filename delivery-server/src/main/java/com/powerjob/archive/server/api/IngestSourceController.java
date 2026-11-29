@@ -32,15 +32,15 @@ public class IngestSourceController {
 
     @GetMapping("/{sourceId}/trend")
     public List<Map<String, Object>> trend(@PathVariable long sourceId, @RequestParam(defaultValue = "24") int hours) {
-        if (sourceId < 1 || hours < 1 || hours > 720) {
-            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST, "sourceId must be positive and hours must be 1..720");
+        if (sourceId < 1 || hours < 1 || hours > IngestMonitorService.SAMPLE_RETENTION_HOURS) {
+            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST, "sourceId must be positive and hours must be 1..24");
         }
         return monitor.trend(sourceId, hours);
     }
 
     @GetMapping("/{sourceId}/changes")
     public List<Map<String,Object>> changes(@PathVariable long sourceId,@RequestParam(defaultValue="24") int hours,@RequestParam(defaultValue="200") int limit) {
-        if (sourceId<1 || hours<1 || hours>720 || limit<1 || limit>200) throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST,"Invalid directory query");
+        if (sourceId<1 || hours<1 || hours>IngestMonitorService.SAMPLE_RETENTION_HOURS || limit<1 || limit>200) throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST,"Invalid directory query");
         return monitor.changes(sourceId,hours,limit);
     }
 

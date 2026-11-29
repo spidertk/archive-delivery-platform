@@ -24,20 +24,33 @@ public class MonitorDashboardService {
     }
 
     public List<Map<String,Object>> channels(Instant now) {
-        // 进数总量只读范围总计且排除基线，防止叶目录重复累计；今天按北京时间完整日界计算。
+        // 同一查询合并已归并与仍保留的范围总计，清理前后累计进数连续；今日只读北京时间日界内的采样。
         Instant start=now.atZone(ZoneId.of("Asia/Shanghai")).toLocalDate().atStartOfDay(ZoneId.of("Asia/Shanghai")).toInstant();
         var result=store.status();
         var registered=jdbc.query("SELECT source_id,oss_uri FROM ingest_source",(rs,row)->new SourceSnapshot.Source(rs.getLong(1),rs.getString(2)));
         for (var channel : result) {
             @SuppressWarnings("unchecked") var scopeIds=(List<Long>)channel.get("sourceIds");
-            var traffic=jdbc.queryForMap("SELECT min(observed_at) AS \"monitoringSince\",coalesce(sum(added_bytes+changed_bytes) FILTER(WHERE NOT is_baseline),0) AS \"incomingTotalBytes\","+
-                    "coalesce(sum(added_bytes+changed_bytes) FILTER(WHERE NOT is_baseline AND observed_at>=? AND observed_at<=?),0) AS \"incomingTodayBytes\" "+
-                    "FROM ingest_monitor_record WHERE record_type='SAMPLE' AND directory='' AND source_id=ANY(?::bigint[])",Timestamp.from(start),Timestamp.from(now),MonitorStore.ids(scopeIds));
+            String ids=MonitorStore.ids(scopeIds);
+            var traffic=jdbc.queryForMap("""
+                    WITH samples AS (
+                        SELECT min(observed_at) AS first_seen,
+                               coalesce(sum(added_bytes+changed_bytes) FILTER(WHERE NOT is_baseline),0) AS incoming,
+                               coalesce(sum(added_bytes+changed_bytes)
+                                   FILTER(WHERE NOT is_baseline AND observed_at>=? AND observed_at<=?),0) AS today
+                        FROM ingest_monitor_record WHERE record_type='SAMPLE' AND directory='' AND source_id=ANY(?::bigint[])
+                    ), pruned AS (
+                        SELECT min(monitor_pruned_since) AS first_seen,coalesce(sum(monitor_pruned_incoming_bytes),0) AS incoming
+                        FROM ingest_source WHERE source_id=ANY(?::bigint[])
+                    )
+                    SELECT least(samples.first_seen,pruned.first_seen) AS "monitoringSince",
+                           samples.incoming+pruned.incoming AS "incomingTotalBytes",samples.today AS "incomingTodayBytes"
+                    FROM samples CROSS JOIN pruned
+                    """,Timestamp.from(start),Timestamp.from(now),ids,ids);
             traffic.replaceAll((key,value)->value instanceof Timestamp time?time.toInstant().toString():value);
             channel.putAll(traffic);
             // 历史上传沿原 source_id 血缘查询，包含覆盖范围中未被监控重复扫描的业务来源。
-            var ids=registered.stream().filter(source->source.key().equals(channel.get("channelKey"))).map(SourceSnapshot.Source::id).toList();
-            var targets=uploads(ids,start,now);
+            var registeredIds=registered.stream().filter(source->source.key().equals(channel.get("channelKey"))).map(SourceSnapshot.Source::id).toList();
+            var targets=uploads(registeredIds,start,now);
             channel.put("destinations",targets);
             channel.put("deliveryTotalBytes",targets.stream().mapToLong(row->((Number)row.get("totalBytes")).longValue()).sum());
             channel.put("deliveryTodayBytes",targets.stream().mapToLong(row->((Number)row.get("todayBytes")).longValue()).sum());

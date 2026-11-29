@@ -30,11 +30,11 @@ class PipelineRegistryTest(unittest.TestCase):
         self.assertNotIn("maxPackageBytes", delivery["definition"]["config"]["assignment"])
         batch = pipeline_registry.select("archive-batch-jun", self.root)
         self.assertEqual(batch["definition"]["config"]["assignment"]["maxPackageBytes"], 104857600)
-        self.assertEqual(batch["definition"]["config"]["assignment"]["entityWorkers"][0]["workers"][0]["maxPackagesPerRound"], 6000)
+        self.assertEqual(batch["definition"]["config"]["assignment"]["entityWorkers"][0]["workers"][0]["maxPackagesPerRound"], 100)
         extension = next(item for item in batch["definition"]["config"]["assignment"]["entityWorkers"]
                          if item["entityCode"] == "jun")
         self.assertEqual(extension["vendorCode"], "alibaba")
-        self.assertEqual(extension["workers"], [{"workerGroup": "group2", "maxPackagesPerRound": 100}])
+        self.assertEqual(extension["workers"], [{"workerGroup": "group2", "maxPackagesPerRound": 6000}])
 
     def test_missing_external_evidence_is_rejected(self):
         path = self.root / "deploy" / "pipelines" / "archive-delivery-jun.md"
@@ -50,14 +50,27 @@ class PipelineRegistryTest(unittest.TestCase):
 
     def test_case_environment_contains_target_and_unique_batch(self):
         case = pipeline_registry.select("archive-batch-jun", self.root)
-        with mock.patch("sys.stdout", new=io.StringIO()) as output:
+        # 黄金资料保留目标身份与数量，运行时地址仅出现在生产环境与生成快照中。
+        with mock.patch.dict("os.environ", {"PROD_ENTITY_2_HOST": "ftp-extension.example",
+                                           "PROD_OSS_URI": "oss://test-source/products/"}), \
+             mock.patch("sys.stdout", new=io.StringIO()) as output:
             pipeline_registry.emit_shell(case)
+            targets = pipeline_registry.production_targets(case["golden"])
         text = output.getvalue()
-        self.assertIn("PROD_ENTITY_COUNT=1", text)
+        self.assertIn("PROD_ENTITY_COUNT=2", text)
         self.assertIn("PROD_TARGET_COUNT=100", text)
-        self.assertIn("PROD_OSS_URI=oss://sg-storage-20261013-6vmlk/internal/gpt-sse-wire-fix-20261112-v1/products/", text)
+        self.assertIn("PROD_OSS_URI=oss://test-source/products/", text)
+        self.assertIn("PROD_ENTITY_2_HOST=ftp-extension.example", text)
+        self.assertEqual("ftp-extension.example", targets[1]["host"])
+        self.assertEqual("replace-ftp-host", case["golden"]["targets"][1]["host"])
         self.assertIn("alibaba", text)
         self.assertIn("REGISTRY_DELIVERY_BATCH=PROD-ARCHIVE-BATCH-JUN-", text)
+
+    def test_missing_production_host_is_rejected(self):
+        case = pipeline_registry.select("archive-batch-jun", self.root)
+        with mock.patch.dict("os.environ", {"PROD_ENTITY_2_HOST": ""}), \
+             self.assertRaisesRegex(ValueError, "PROD_ENTITY_2_HOST is required"):
+            pipeline_registry.production_targets(case["golden"])
 
 
 if __name__ == "__main__":
