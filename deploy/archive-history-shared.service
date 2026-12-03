@@ -1,0 +1,24 @@
+[Unit]
+Description=Archive Delivery shared historical batch by FTP group
+Wants=network-online.target
+After=network-online.target docker.service
+ConditionPathExists=/opt/archive-history-shared/current/release.json
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/archive-history-shared/current
+ExecStart=/usr/bin/python3 /opt/archive-history-recovery/production-history-shared-consumer.py --release /opt/archive-history-shared/current/release.json --packages /opt/archive-history-shared/current/packages.jsonl.gz --state /opt/archive-history-shared/current/state --legacy-state /opt/archive-delivery-control/history-recovery-2badbbd793e5 --ssh-config /opt/archive-delivery-control/history-recovery-2badbbd793e5/worker-ssh.conf --run
+Restart=on-failure
+RestartPreventExitStatus=1
+RestartSec=60s
+TimeoutStopSec=2500s
+KillMode=mixed
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

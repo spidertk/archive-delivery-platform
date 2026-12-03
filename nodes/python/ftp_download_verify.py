@@ -54,7 +54,7 @@ def remote_matches(ftp, remote, expected_size, expected_sha):
 
 
 def discard_remote_partial(ftp, path):
-    """每次 DELE 前复核业务时钟，下载窗口内将清理交给 07:00 后的重试。"""
+    """每次 DELE 前复核业务时钟，下载窗口内将清理交给 10:00 后的重试。"""
     retry_after = download_window_retry_seconds()
     if not retry_after:
         ftp.delete(path)

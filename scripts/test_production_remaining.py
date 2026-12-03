@@ -293,9 +293,9 @@ class ProductionRemainingTest(unittest.TestCase):
 
     def test_alibaba_maintenance_candidates_follow_beijing_download_window(self):
         utc = datetime.timezone.utc
-        boundary = datetime.datetime(2026, 11, 27, 23, tzinfo=utc).timestamp()
-        cases = [(-18001, False, '00:00:00'), (-18000, True, '07:00:00'),
-                 (-1, True, '07:00:00'), (0, False, '07:00:00'), (3600, False, '07:00:00')]
+        boundary = datetime.datetime(2026, 11, 28, 2, tzinfo=utc).timestamp()
+        cases = [(-28801, False, '00:00:00'), (-28800, True, '10:00:00'), (-10800, True, '10:00:00'),
+                 (-1, True, '10:00:00'), (0, False, '10:00:00'), (3600, False, '10:00:00')]
         # 时窗打开仅生成候选。当前交付日、将来日期和非日期目录仍不能进入清单。
         for seconds, protected, window_start in cases:
             observed = boundary + seconds

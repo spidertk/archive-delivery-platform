@@ -26,6 +26,69 @@ PostgreSQL 在一条只读 SQL 内检查批次、逐包核对最新成功 `oss.u
 - `409 DELIVERIES_INCOMPLETE` 返回 `incompleteBatchIds`。`409 VERIFICATION_MISMATCH` 需先查回读与血缘。`409 NOTIFICATION_IN_PROGRESS` 表示相同汇总已有发送请求占位。
 - `503 WECOM_NOT_CONFIGURED` 表示机器人配置不可用。`502 WECOM_NOT_ACKNOWLEDGED` 表示群端未确认。回执不明时先检查群消息，短时占位到期后才能再次手动调用。
 
+2026-12-03 用户指定 Jayden 作业在原 Codex 会话定时播报。中心 `archive-20261203-jayden-status.timer` 每分钟写入私有状态，核对旧 33 张父单和续交父单 2474 的源范围、逐包 OSS/FTP 事实、独立验收和实际目录回执，完成后封存 `completion-ready.json`。个人心跳每十分钟在发起人主会话播报规划、累计及各实体独验数、容量和实时状态，完成后发布最终汇总并停止周期播报。四机性能、历史台账与业务 SFTP 下载定时器沿用当前配置。 [本次运行证据](evidence/20261203-jayden-split/verification.md#自动完成播报)
+
+## 新交付机 SFTP 下载监控
+
+四台 `maas-sftp.service` 在 `2222` 使用只读业务账号 `maas_reader`。成品路径为 `/maasData/archive/<实体>/<交付日期>/`。审计服务从 chroot 内的 syslog 接收业务账号的会话和成品读取记录，用 Linux 提供的进程身份关联会话。正常关闭且读取字节数与实际文件大小一致时标记整包。短读、强制关闭及无法核对大小的非零读取也保留明细。
+
+`june-2` 用本机与三台异机的只读采集结果汇总。专用 SSH 密钥绑定实体和中心私网来源，固定对端主机公钥。配置使用四台实际交付机，`joined` 以 Unix 秒标记各台开始采集的时刻。发送器复用中心 API 受控 `.env` 中的企业微信机器人配置。
+
+北京时间 02:00（含）至 07:00（不含）核对四台。每台都至少有一次业务账号成功进入 SFTP 会话和一次整包读取后，首次检查即报一次成功。07:00 未齐时发一次告警，逐台列出无登录、无整包下载或采集未确认。检查频率为每半小时，07:00 单独收口。登录和读取取非回环连接的持久审计。发送状态保存在 `/var/lib/archive-sftp-monitor/daily-report.json`，HTTP 200 且企业微信 `errcode=0` 才标记当天已报。原文待确认时保留给有限重试。
+
+下载明细全天留存于各机 `/var/lib/archive-sftp-audit/<北京时间读取日期>.jsonl`。记录含实体、成品业务日、文件名、读取时间、实际读取字节、文件大小、是否整包、关闭类型和来源类别。按读取日导出做对账时，使用实体、业务日和文件名匹配成品清单。逐次读取原样保留，重复读取仍可辨认。项目方落盘情况以对方收包清单为准。明细从本版启用时开始记录。
+
+在 `june-2` 可预览当天窗口的四台结果和导出全天明细。发布时先停中心旧定时器并确认发送服务已退出，在四台安装新脚本及审计 unit。实际 `2222` 样包通过后，在中心安装新发送 unit 和定时器，检查预览、CSV 和下次触发时间。
+
+```bash
+systemctl list-timers archive-sftp-download-monitor.timer --no-pager
+systemctl is-active archive-sftp-audit.socket
+python3 /opt/archive-sftp-monitor/sftp-download-monitor.py run --preview
+python3 /opt/archive-sftp-monitor/sftp-download-monitor.py details --date 2026-12-03 > sftp-downloads-2026-12-03.csv
+journalctl -q -u archive-sftp-download-monitor.service --since today --no-pager -o cat
+```
+
+对单台下载漏计，核对真实 `2222` GET 的大小、SHA 与逐包明细，检查回环及未知来源记录。 [生产验收与对账](evidence/20261130-sftp-download-monitor.md)
+
+## 四机性能监控
+
+新中心 `june-2` 每分钟读取一次四台主机的 CPU、I/O 等待、可用内存、FTP 与工作卷容量、块设备吞吐及生产 Worker 数。采样约一秒。同盘容量及 I/O 计算一次，生产 Worker 通过固定项目与服务标签识别，验收临时容器单列。中心用固定只读 SQL 合并各组当前任务数。原始样本进入中心 service journal，I/O 等待只作为趋势信号。 [Linux CPU 计数器](https://docs.kernel.org/filesystems/proc.html) · [Linux 块设备计数器](https://docs.kernel.org/block/stat.html)
+
+连续三轮 CPU ≥95%、I/O 等待 ≥25%、可用内存 ≤10%、目标盘低于 30 GiB、Worker 低于基线、任务 `BLOCKED`、有 `READY` 而无 `RUNNING` 或采集故障时发送一条新增异常汇总。同类异常在连续三轮恢复正常后才可再次触发。Worker 基线按 `june/june-1/june-2/june-3` 分别为 `8/4/8/4`，经预检的调容可在现有中心 `coordinator.json` 中设置 `performance_expected_workers`。企业微信确认后清除待发送原文，保留失败待重试消息。
+
+本次历史补传可在北京时间整点、半点使用同一采样和现有企业微信群机器人播报。进度来自中心 `/var/lib/archive-history-progress/summary.json`，须与生产放行计划匹配。原历史包所有相关原料均绑定独立验收及实物证据才计入已覆盖量。群消息同时按中心受控完成回执汇总最近 30 分钟的新成品包数、十进制 GB 和四机明细。性能比较用实际验收的新成品吞吐。机器采样、中心队列、进度台账或完成回执不可用时，分别在消息中标明。接收成功后按半小时去重，失败时保留原文待重试。受理暂停时继续播报真实状态，计划内全部原历史包验收后发最后一条。性能异常和 SFTP 登录下载各自有独立通知。
+
+半小时群报从中心最近 30 分钟日志配对主机资源与队列数据，一分钟只采用一次。只有 Worker 在预期槽位满载且仍有待领任务，有至少 5 次采样同时满足 CPU ≤75%、I/O 等待 ≤10%、各盘忙 ≤75%、可用内存 ≥4 GiB 和盘余 ≥30 GiB，且占这类带载样本的至少 80%，才提示可试加 1 槽。窗口内的反复资源压力和待领无执行优先提示。空闲、缺少有效样本和任务等待均单独标注。试验收益继续以同机同规模的多轮完整验收吞吐衡量。
+
+部署时在四机将 `scripts/archive-performance-monitor.py` 与更新后的 `scripts/sftp-download-monitor.py` 安装到既有 `/opt/archive-sftp-monitor/`，先放性能脚本，再原子替换 SFTP 采集脚本。使用 root 所有、可读不可由非 root 写入的文件。各机先运行 `python3 /opt/archive-sftp-monitor/archive-performance-monitor.py sample --entity 对应实体`。保留原 `authorized_keys` 受限入口，通过中心预览复核四个主机样本和 PG 计数，再按既有 SFTP 只读预览复核登录、下载采集。仅在中心安装下列一对 unit，并在样本核验通过后启用定时器。
+
+```bash
+python3 /opt/archive-sftp-monitor/archive-performance-monitor.py run --preview
+python3 /opt/archive-sftp-monitor/archive-performance-monitor.py run --report-now --preview
+python3 /opt/archive-sftp-monitor/sftp-download-monitor.py run --preview
+systemd-analyze verify /etc/systemd/system/archive-performance-monitor.service /etc/systemd/system/archive-performance-monitor.timer
+systemctl daemon-reload
+systemctl enable --now archive-performance-monitor.timer
+systemctl list-timers archive-performance-monitor.timer --no-pager
+journalctl -u archive-performance-monitor.service -n 20 --no-pager -o cat
+```
+
+首次播报可在中心执行 `systemctl start archive-performance-monitor.service`，或用 `run --report-now` 发当前时段的进度。用日志中的 `History progress WeCom notification acknowledged` 核对群回执。性能监控回退时停止并禁用自己的定时器，保留回执状态和原有 SFTP 下载监控。四机指标通过预览复核属于只读采样验证，持续异常的企业微信回执独立核对。
+
+用户要求暂停群播报时，由中心 systemd 覆盖性能服务的 `ExecStart`，保留 `--machine-inspection` 并追加 `--preview`。性能定时器继续采样并记入 journal。回执游标留在原状态文件，恢复播报按同一时段去重。
+
+四机巡检每分钟在中心 `/var/lib/archive-performance-monitor/machine-inspection.md` 更新机器、全期规划、今日计划、今日已交、磁盘容量、可用空间六列。全期规划来自获准冻结清单。今日计划按北京时间 02:00 切换业务日，已建子单使用实际任务业务日，未建任务的到期波按审批清单计包，前日积压和当前已受理的提前波纳入计算，受单机 6,000 包上限约束。今日已交按当日 PG 成功任务、独立验收和该波实物回执三方一致的成品任务计数。同一个成品的多个原料只计一包。
+
+进度由 `archive-history-progress.timer` 约五分钟核对一次，实际磁盘容量和空间来自本轮 FTP 与 Worker 的挂载读数，分盘则分别列示。日切等待新台账时当日字段显示待核。资源或队列异常以及停写状态列在表下。可用下列命令区分当前表、数据更新时间和自动接续状态。
+
+```bash
+cat /var/lib/archive-performance-monitor/machine-inspection.md
+systemctl list-timers archive-performance-monitor.timer archive-history-progress.timer archive-history-watchdog.timer
+journalctl -u archive-history-watchdog.service --since '10 minutes ago' --no-pager -o cat
+```
+
+历史协调器的异常退出由 `archive-history-watchdog.timer` 每分钟在中心检查，与性能采样错开。状态失败或主机启动后尚未运行时，从原审批、PG、业务验收回执和待确认写入意图完成只读预检，取得且释放原运行锁后启动同一个协调服务。用 `journalctl -u archive-history-watchdog.service` 核对运行、启动请求或待处置状态。主动停写沿用 `DRAIN`，业务证据有冲突沿用 `requires-attention.json`。资源保护等待仍由协调器分实体每 45 秒复查。中心关键交付容器和四台 Worker 的故障自启由 Docker 的 `unless-stopped` 策略负责。
+
 ## 授权后的全量批次续跑
 
 同一批次的试跑独立外部核验通过后，可通过同一生产入口继续消费全部剩余包；真实预检仍必跑，已有提交先检查/核验，不重复 POST。`PROD_DELIVER_ALL=true` 启用此行为，`PROD_BATCH_WAVE_SIZE=100` 限制每轮最多 100 个包，最后的小尾批按实际剩余数提交。每轮内部保持实际 Worker 组的并发配置。
@@ -38,6 +101,40 @@ PROD_TARGET_COUNT=2 PROD_SUBMISSION_COUNT=1 PROD_OSS_URI='<原OSS URI>' \
 ```
 
 每个提交达到 DELIVERED 并通过 SOURCE_GET、TARGET_GET、FTP_GET、SIZE_SHA、NO_PARTIAL 独立验收后，及时回收对应执行机 Docker 工作卷 `ftp-verify` 下的下载副本。来源缓存的回收门槛仍为可用空间低于 75 GiB。默认保护所有未交付规划引用；取得用户低磁盘清理授权后，可用 `PROD_EVICT_VERIFIED_SOURCE_CACHE=true` 忽略其他批次未消费的规划引用，本批次未交付包和所有已建未完成任务引用继续受保护。删除前逐文件核对 size/SHA 并二次查引用，保存原验收日志摘要、白名单、删除与跳过审计。缺缓存时按原 URI、版本、size/SHA 从 OSS 重新下载。执行范围为当前 Docker 数据卷的精确路径，manifest、最终 OSS/FTP、数据库事实和租约继续保留。BLOCKED、缺失收据、SHA 不符、回收后空间仍不足 30 GiB 或跨组包会停止新增提交。2026-11-25 的额外回收授权只覆盖 jun-2 批次 8。
+
+历史恢复每包完成五项独立验收后，目标机直接从实际 FTP 成品目录核对文件类型、大小、SHA 和同包 `.partial`。目录验收回执写入 `ftp-directory.json`，原有业务 SFTP 证据按原文件与 SHA 接续。逐包通过后立即回收对应工作卷临时副本。北京时间 02:00–10:00 业务下载窗口内，所有其他日期目录和已有业务 FTP/SFTP 文件受保护。工作卷回收按终态、引用、size 与 SHA 确定白名单，允许在该时间段执行。
+
+原逐波历史补传由 `june` 集中建批。目标是另外三台时，唯一目标子单受理后，用 V34 本批冻结的定位、PG 归属、最新引用及本机 size/SHA 回收 `june` 上的准备副本。`june` 的执行来源待独验和实际成品核验完成后回收。启动时同样核验并补清以前的已验收副本，旧零字节回执另存审计。75 GiB 水位用于空间预检时追加回收。日成品容量按实际验收字节计量，并叠加 02:00–10:00 的前一业务日留存。 [四机实测与 2 TB 容量核算](evidence/20261130-history-redelivery-plan/四机续跑调度与清理核验.md#集中建批与日交付-2-tb-核算)
+
+历史恢复按实体持有当前未完成波次。CPU、磁盘或余量触发保护时，只暂停受影响的实体并每 45 秒复查，可用后从同一波的权威检查点接续。当天额度和日切截止按北京时间等至下个允许窗口。其他实体继续独立作业，已受理任务保留原组和记录。运行日志 `HOST_SAFE_HOLD` 给出实体、原因及复查时间，异常数据或不明确的写入仍按既有停写门槛处理。
+
+FTP 下载窗口内，同一已受理子单的全部未完成任务均须在当前 FTP 回验节点处于 `DOWNLOAD_WINDOW_WAIT`，且 PG 登记的下次重试在北京时间 10:00 的保护截止范围内，本实体才按最早登记重试时刻复查。其余实体继续执行。恢复后以原父批、原子单和原回执接续。普通等待继续用 45 分钟期限，真实失败执行停写处理。
+
+历史恢复按北京时间 02:00 日切。02:00 前使用上一自然日，跨过 02:00 后使用当天。恢复计划的起始业务日是调度下界。新清单发布、父批创建和交付提交前各按当前时刻复核业务日。本次续交由中心定时器在 2026-12-01 02:00 启动，接纳提前完成且验收通过的 12 月 1 日八包，并依源 SHA 和请求 ID 避免重提。
+
+用户授权以当日可用磁盘提前交付时，使用中心私有 `advance-delivery.json` 绑定计划摘要、实际业务日和指定实体。协调器从这些实体顺序领取尚未受理的原清单波次，并逐波复核真实空间、包额和业务日期。授权到期后按原计划接新单，已受理父单按 PG 事实和写入意图恢复。生产日期维护仍使用既有按日期和账户锁的运维入口。
+
+历史补传常驻服务启用自动调拨后，空闲组先接续已绑定波，再考虑更早的未受理完整波。同一天优先本组原分配，其他空闲组可以承接更早业务日的积压。实时容量预检通过后先持久化 `target-assignment.json`，原波 ID、原料 SHA、文件顺序和包装边界贯穿接单、验收及重启恢复。实际生产归属同时写入正常的批次重分配、提交与任务记录，独立验收和 SFTP 从实际目标机执行。每个实体逐波复查空间、压力、6,000 包日上限与截止时间。
+
+每笔新的历史子单提交前，目标机按当前实际业务日调用标准维护。02:00–10:00 返回保护状态，10:00 起由目标机在账户排他锁内清理合法的更早直属日期目录，逐文件复查库存身份与时间并保存审计。当前业务日和已有子单进入各自的正常交付和恢复流程。维护待确认时，协调器保留该组的等待和重试记录，其他组继续推进。
+
+中心校验历史恢复清单时，每实体最多同时执行两个真实 OSS 条件 GET。完整 SHA、原始请求及正文校验完后按计划原顺序登记唯一性台账。日志 `RAW_SOURCE_ADMISSION_TIMING` 分开统计新读取和已有回执，排障时可用 `--source-check-parallelism 1` 降回单路。核算吞吐时区分原料读取、流水线终态以及包含独验和回收的完整波次用时。
+
+用户单独授权立即跑一波时，`--one-current-wave JOB...` 使用已审核的下一组任务及当前业务日，四台各最多一个任务。手动波与定时服务共用中心状态和锁。重复调用同一组任务只复核已有受理和回执。近截止 15 分钟按容量与时窗护栏暂停新受理；已在途仍由原任务处理。 [手动一波原交付单](evidence/20261130-history-redelivery-plan/11月30日手动一波原交付单清单.md)
+
+### 普通新来源流式建批
+
+大批量新 OSS 来源可用一张父单规划。普通前缀可在已发布的 `archive-batch` Pipeline 配置 `sourceMaterialization=STREAM_VERIFY`。有精确对象范围时，使用同桶的 `.archive-sources.json`，写入 `schemaVersion: 2`、`sourcePrefix` 和按装箱顺序排列的 `sources`。每个对象仅提供 `objectKey`、`sizeBytes` 和 `etag`。清单上限 8 MiB，键必须位于该前缀内且互不重复。
+
+中心通过标准创建批次接口受理。准备 Worker 按固定并行度对冻结的 ETag 执行条件 GET，读完每个对象并核对大小、计算 SHA-256。完整来源核验后，按原规则顺序装箱并登记每包归属。V34 的定位保存真实 URI、版本和 SHA 关联。各执行组按实际磁盘及本业务日 FTP 配额提交子单，领取已归属的完整包并在执行时从 OSS 下载。验收仍按实际目标机执行五项外验和目录复核。
+
+从分段生产作业切换时，先让旧入口停在最后一张完整且独验通过的父单。用旧父单的冻结位置、来源大小和 ETag 与原始对象清单做差集，核对既有独验回执，再仅对剩余对象创建新父单。新父单规划完成后回查是否有真实来源 SHA 已被旧子单领取，逐组试交付后再启用批量。
+
+### SHA 对账单父批
+
+`june-2` 复用已审阅的镜像来源 SHA、大小和 OSS 位置，与指定提交时间之后的现网占用做差集。旧补传停写并释放控制锁、已受理子单分别独验结束后，封存一张父单的索引与分片。V35 的镜像入口只读控制对象，引用已有来源归档并保留整包、实体组及本批镜像定位。
+
+四组在各自实际盘和当日 FTP 额度内提交子单，组内续跑优先对账已受理意图并继续验收。首组试跑各两包，按三十 GiB 预留、六千包上限及截止预算自动计算后续批量。实际成品和五项独验完整后回收工作副本。每组的状态、交付量和异常原因写入受控工作目录，检查用 `journalctl -u archive-history-shared.service`。生产发布、回滚与日期保护均沿用现有授权和预检。
 
 ## 波次回放与分盘复测
 
@@ -221,16 +318,16 @@ find "$FTP_DIR" -maxdepth 1 -type f -name '*.partial' -print
 
 ## 7. 安全基线
 
-- API 8080 和 PowerJob 7700 仅绑定回环；PG 5432 为跨机访问绑定 `0.0.0.0`；FTP 仅在 Compose 内网。
-- 云安全组只按实际访问方公网 IP `/32` 放通 PG，不向 `0.0.0.0/0` 开放。`ARCHIVE_PG_BIND_ADDRESS=0.0.0.0`、`POWERJOB_BIND_ADDRESS=127.0.0.1`。同机 Worker 使用 `POWERJOB_SERVER_ADDRESS=powerjob-server:7700` 发现服务，PowerJob external address 配置为 `powerjob-server`、external port 配置为 `10010` 供后续心跳和调度；external port 不能配置为管理端口 7700。
+- 2026-11-30 新中心 `june-2` 私网为 `172.19.119.132`。API 8080、PG 5432、PowerJob 7700/10010、来源看板 8090 均在中心回环监听。异机 Worker 通过各自专用 SSH 账号和绑定源地址的公钥，转发中心回环的 5432、7700、10010。Worker 通告使用对应新机实际私网地址和实例端口。 [新中心切换与核验](evidence/20261130-new-center-cutover.md)
+- 同机 Worker 从 Compose 内网 `powerjob-server:7700` 发现调度，通过 10010 接收和回报。异机 FTP 21 在对应本机用受控账户访问，中心 `ftp-june:21` 仍在 Compose 内网。业务下载 SFTP 使用各实体的 2222。
 - 日志不得包含 AK/SK、FTP/数据库密码、JWT 或私钥。发现泄露先轮换 Secret，再清理受控日志。
 - 禁止数据库直写 SUCCEEDED/DELIVERED、伪造节点 locator 或用 skipped 测试代替生产证据。
 
 ## jun-2 授权日期保留
 
-北京时间每日 02:00（含）至 07:00（不含）为业务下载保护窗口。运维与交付节点均保持现有 FTP 路径及字节，允许新增和只读核验。发现同包旧暂存则等待窗口结束，按相同包锁和 size/SHA 规则恢复。已有 FTP 文件的删除、替换或移走需满足时间窗口和对应授权。更早合法日期目录的自动清理按下文提交前规则执行。Worker Java 与 FTP Python 节点配套发布，以便 DOWNLOAD_WINDOW_WAIT 正确投影为等待状态。
+北京时间每日 02:00（含）至 10:00（不含）为业务下载保护窗口。运维与交付节点均保持现有 FTP 路径及字节，允许新增和只读核验。发现同包旧暂存则等待窗口结束，按相同包锁和 size/SHA 规则恢复。已有 FTP 文件的删除、替换或移走需满足时间窗口和对应授权。现网 Worker 的单次等待最多五小时，中心可按已登记的较早时间复查，Python 节点在每次重试时按实际时钟重新判定保护窗口。
 
-FTP 节点仅传输和核验本包。Alibaba 规划在北京时间 02:00（含）至 07:00（不含）标记业务下载保护，仍可建议新增波次。北京时间 02:00 前和 07:00 起，`ftpMaintenance.candidateDates` 列出早于交付日期且早于北京时间当天的合法直属日期目录。规划输出属于只读建议。2026-11-29 用户授权生产续交和标准生产入口在下一次提交前先应用该策略，跨日使用该次提交绑定的业务日期。02:00–07:00 跳过删除，允许新增和独立回验。
+FTP 节点仅传输和核验本包。Alibaba 规划在北京时间 02:00–10:00 标记业务下载保护，仍可建议新增波次。北京时间 10:00 起，标准生产续交和提交前维护处理早于交付日期且早于北京时间当天的合法直属日期目录。跨日使用本次提交绑定的业务日期。生产 Worker 和提交前维护共用挂载的 `ftp_policy.py`，业务日仍在 02:00 切换。
 
 FTP 日期自动维护须先核对处置清单及无在途任务，使用和同机 Worker 相同的 `/data/ftp-verify/.retention` 账户锁排他，并在拿锁后复查时窗和目录。传输持共享锁，保留业务日目录和非日期目录。内置 FTP 的 `FTP_ALLOW_DATE_CLEANUP` 只控制账户的删除权限。发布时配套更新 Java Worker、Python 节点和续跑脚本，历史不可变版本继续使用原 FTP 路径。
 

@@ -151,7 +151,7 @@ class FtpNodeTest(unittest.TestCase):
         with reserve_capacity(self.ftp, other, maximum=2) as second:
             self.assertTrue(second.granted)
 
-    def test_upload_preserves_other_dates_and_ordinary_files_after_seven(self):
+    def test_upload_preserves_other_dates_and_ordinary_files_outside_protection(self):
         unchecked = ["2026-11-19/nested/a.tar.gz", "2026-11-22/b.tar.gz",
                      "2026-11-21/keep.tar.gz", "operator-evidence/keep.txt", "2026-02-30/invalid-date.txt"]
         for path in unchecked:
@@ -169,7 +169,9 @@ class FtpNodeTest(unittest.TestCase):
     def test_download_window_defers_replacing_an_existing_partial(self):
         name = self.request["remotePath"]
         self.write_remote(name + ".partial", b"unfinished")
-        with patch.object(node, "download_window_retry_seconds", return_value=1800):
+        protected_at = datetime.datetime(2026, 12, 2, 9, 30, tzinfo=ftp_policy.BEIJING)
+        with patch.object(node, "download_window_retry_seconds",
+                          side_effect=lambda: ftp_policy.download_window_retry_seconds(protected_at)):
             self.assertEqual({"status": "DOWNLOAD_WINDOW_WAIT", "retryAfterSeconds": 1800}, self.transfer())
         self.assertEqual(b"unfinished", self.ftp.path(name + ".partial").read_bytes())
         self.assertFalse(self.ftp.path(name).exists())
@@ -294,13 +296,14 @@ class FtpNodeTest(unittest.TestCase):
 
 
 class RetentionWindowTest(unittest.TestCase):
-    def test_download_window_includes_two_and_excludes_seven_in_beijing(self):
+    def test_download_window_includes_two_and_excludes_ten_in_beijing(self):
         # 凌晨业务方下载时段按北京时间计算，不受运行机器 UTC 本地日历影响。
         utc = datetime.timezone.utc
         self.assertEqual(0, ftp_policy.download_window_retry_seconds(datetime.datetime(2026, 12, 1, 17, 59, 59, tzinfo=utc)))
-        self.assertEqual(18000, ftp_policy.download_window_retry_seconds(datetime.datetime(2026, 12, 1, 18, tzinfo=utc)))
-        self.assertEqual(1, ftp_policy.download_window_retry_seconds(datetime.datetime(2026, 12, 1, 22, 59, 59, 900000, tzinfo=utc)))
-        self.assertEqual(0, ftp_policy.download_window_retry_seconds(datetime.datetime(2026, 12, 1, 23, tzinfo=utc)))
+        self.assertEqual(28800, ftp_policy.download_window_retry_seconds(datetime.datetime(2026, 12, 1, 18, tzinfo=utc)))
+        self.assertEqual(10800, ftp_policy.download_window_retry_seconds(datetime.datetime(2026, 12, 1, 23, tzinfo=utc)))
+        self.assertEqual(1, ftp_policy.download_window_retry_seconds(datetime.datetime(2026, 12, 2, 1, 59, 59, 900000, tzinfo=utc)))
+        self.assertEqual(0, ftp_policy.download_window_retry_seconds(datetime.datetime(2026, 12, 2, 2, tzinfo=utc)))
 
     def test_ftp_protection_rejects_an_unbound_local_clock(self):
         with self.assertRaisesRegex(ValueError, "timezone-aware"):

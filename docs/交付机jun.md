@@ -9,8 +9,8 @@
 | 主库/主机 | `8.222.228.188` |
 | 实体 | `vendorCode=alibaba`、`entityCode=jun` |
 | Worker 组 | `group2` |
-| Worker 服务 | 新机器本地 `worker-4`、`worker-5`、`worker-6`，每组总并发 3 |
-| 每轮规划容量 | `100` 包，由主库 `archive-batch` Pipeline 固化 |
+| Worker 服务 | 新机器本地 `worker-4` 至 `worker-11`，每组总并发 8 |
+| 每轮规划容量 | `6000` 包，由主库 `archive-batch` Pipeline 固化 |
 | FTP | 使用 group2 对应 FTP 机器上已有的 FTP；不安装、不重置、不生成账户或密码 |
 | 数据库 | 新机器通过主库 PostgreSQL `archive_delivery` 连接 |
 | PowerJob | 新机器通过 SSH 隧道发现主库 PowerJob；不部署本地 PowerJob Server |
@@ -27,8 +27,8 @@ WORKER_HOST=<扩展交付机公网 IP>
 WORKER_GROUP=group2
 VENDOR_CODE=alibaba
 ENTITY_CODE=jun
-TASK_CONCURRENCY=3
-MAX_PACKAGES_PER_ROUND=100
+TASK_CONCURRENCY=8
+MAX_PACKAGES_PER_ROUND=6000
 FTP_HOST=<group2 对应 FTP 主机>
 FTP_PORT=21
 FTP_ROOT_PATH=/
@@ -37,7 +37,7 @@ FTP_ROOT_PATH=/
 安全组和防火墙按以下方向放行：
 
 - 主库 PostgreSQL `5432/tcp` 只允许 `WORKER_HOST/32`；不要向公网开放。
-- Worker 的 PowerJob Worker 端口 `27777`、`27778`、`27779` 只允许 `PRIMARY_HOST/32`。
+- Worker 的 PowerJob Worker 端口 `27777` 至 `27784` 只允许 `PRIMARY_HOST/32`。
 - SSH 隧道账户只允许从 Worker 到主库建立端口转发；不开放 Worker 的 7700、10010 到公网。
 - 扩展机必须能访问 group2 对应 FTP；主库继续访问 group1 的 FTP。两台 FTP 服务端都不因本次扩展重建或改密。
 
@@ -106,7 +106,7 @@ ARCHIVE_DB_URL=jdbc:postgresql://8.222.228.188:5432/archive_delivery
 ARCHIVE_DB_USER=archive
 ARCHIVE_DB_PASSWORD=<主库当前 archive 数据库密码>
 ARCHIVE_WORKER_GROUP=group2
-ARCHIVE_MAX_RUNNING_TASKS=3
+ARCHIVE_MAX_RUNNING_TASKS=8
 ARCHIVE_WORKER_DB_POOL_SIZE=4
 ARCHIVE_WORKER_JAVA_OPTIONS="-Xms128m -Xmx512m"
 ARCHIVE_PREPARATION_DOWNLOAD_THREADS=16
@@ -129,7 +129,7 @@ docker compose -f deploy/docker-compose.worker.yml --env-file deploy/.env ps
 docker compose -f deploy/docker-compose.worker.yml --env-file deploy/.env logs --since 5m worker-4
 ```
 
-验收三个服务都使用 `group2` 和相同总并发：
+验收八个服务都使用 `group2` 和相同总并发：
 
 ```bash
 docker compose -f deploy/docker-compose.worker.yml --env-file deploy/.env exec worker-4 printenv ARCHIVE_WORKER_GROUP
@@ -137,7 +137,7 @@ docker compose -f deploy/docker-compose.worker.yml --env-file deploy/.env exec w
 docker compose -f deploy/docker-compose.worker.yml --env-file deploy/.env exec worker-6 printenv ARCHIVE_WORKER_GROUP
 ```
 
-三条输出都必须为 `group2`。同一扩展机的 Worker 共用本机 `archive_data`，不能挂载 jun-2 的目录；每个 Worker 的 PowerJob 外部端口分别为 `27777`、`27778`、`27779`。
+八个 Worker 输出都必须为 `group2`。同一扩展机的 Worker 共用本机 `archive_data`，不能挂载 jun-2 的目录；每个 Worker 的 PowerJob 外部端口分别为 `27777` 至 `27784`。
 
 ## 四、主库登记实体和发布 Pipeline
 
@@ -166,7 +166,7 @@ PROD_FTP_ENTITY_2_PASSWORD=<group2 FTP 密码，原样复用>
 {
   "vendorCode": "alibaba",
   "entityCode": "jun",
-  "workers": [{"workerGroup": "group2", "maxPackagesPerRound": 100}]
+  "workers": [{"workerGroup": "group2", "maxPackagesPerRound": 6000}]
 }
 ```
 
@@ -185,8 +185,8 @@ python3 scripts/pipeline_registry.py materialize archive-batch-jun
 
 ## 五、验收顺序
 
-1. 主库核对 `archive-batch` 最新已发布版本包含 `alibaba/jun/group2/maxPackagesPerRound=100`，并核对实体 API 返回 `workerGroup=group2`。
-2. 扩展机核对三个 Worker healthy、PowerJob 心跳和外部地址正常；主库 5432 只接受扩展机 `/32`。
+1. 主库核对 `archive-batch` 最新已发布版本包含 `alibaba/jun/group2/maxPackagesPerRound=6000`，并核对实体 API 返回 `workerGroup=group2`。
+2. 扩展机核对八个 Worker healthy、PowerJob 心跳和外部地址正常；主库 5432 只接受扩展机 `/32`。
 3. 使用唯一、经过生产授权的批次提交，targets 指定 `vendorCode=alibaba`、`entityCode=jun`；不要复用历史批次，也不要为了验收清理 OSS/FTP。
 4. 观察 `delivery_batch.worker_group=group2`、`delivery_task.worker_group=group2`，确认任务没有落到 group1 或 jun-2。
 5. 真实核对 `SOURCE_GET`、`TARGET_GET`、`FTP_GET`、`SIZE_SHA`、`NO_PARTIAL`；group2 使用自己的 FTP 主机、账户、根目录和现有密码，扩展机本身不创建 FTP 文件服务。
@@ -200,3 +200,9 @@ python3 scripts/pipeline_registry.py materialize archive-batch-jun
 - FTP 失败：先只读检查 group2 FTP 主机、账户、根目录和权限；禁止重建 FTP、改密或清理历史日期目录，也不要切换到 group1 的 FTP。
 - 回退只切换 Worker 镜像/配置并保留 PostgreSQL、PipelineVersion、OSS/FTP 历史；不得 `down -v`、删卷或清空业务数据。
 
+
+## 2026-11-26 扩容核查
+
+用户指定 response-only 来源由 jun/group2 与 jun-2/group1 联合交付，日期固定 2026-11-25。两组各 6000 的容量分配须在创建批次前通过正常 API 发布不可变版本。jun 实测 8 核 16G，但 00:38 仍仅识别原 500 GiB 系统盘，可用约 239 GiB；新增 1 TB 未出现，不能把云控制台扩容声明当成落盘验收。当前组内 8 路为资源上限，必须检查磁盘、数据库总连接与每个 PowerJob 端口后才宣告运行就绪。
+
+本次资源核验：原盘已两次在线扩展至 1.5 TiB，总可用 1,305,794,867,200 字节；Worker 广播地址使用 172.25.55.33，主库到全部八个私网端口可达。容器必须 extra_hosts powerjob-server:127.0.0.1，否则 host network 也无法解析宿主机 hosts。

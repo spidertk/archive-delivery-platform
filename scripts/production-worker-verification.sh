@@ -40,6 +40,7 @@ if [[ "$ACTION" == verify ]]; then
   docker run --rm --network "$NETWORK" --tmpfs /tmp:rw,nosuid,nodev,exec,size=2g \
     -e ARCHIVE_VERIFICATION_PROFILE=production -e ARCHIVE_REAL_E2E=true \
     -e ARCHIVE_VERIFY_EXPECTED_TASKS="$EXPECTED" -e ARCHIVE_VERIFY_DELIVERY_ID="$DELIVERY_ID" \
+    -e ARCHIVE_VERIFY_SOURCE_CONTENT="${ARCHIVE_VERIFY_SOURCE_CONTENT:-false}" \
     -e ARCHIVE_VERIFY_ALLOW_CLEANED_WORK=true -e ARCHIVE_DB_URL="$VERIFY_DB" \
     -e ARCHIVE_DB_USER -e ARCHIVE_DB_PASSWORD \
     -v "$ROOT":/workspace -v "$HOME/.m2":/root/.m2 -v "$VOLUME":/data:ro -w /workspace \

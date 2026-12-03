@@ -17,7 +17,7 @@
         <el-form-item label="交付批次"><el-input v-model="submission.deliveryBatch" /></el-form-item>
         <el-form-item v-for="(target, index) in submission.targets" :key="index" :label="`目标 ${index + 1} vendorCode / entityCode / 包数`">
           <el-input v-model="target.vendorCode" placeholder="alibaba" />
-          <el-input v-model="target.entityCode" placeholder="jun" />
+          <el-input v-model="target.entityCode" placeholder="june" />
           <el-input-number v-model="target.targetCount" :min="1" />
         </el-form-item>
         <el-button type="primary" :loading="submitting" @click="submit">提交交付</el-button>
@@ -77,7 +77,7 @@ import type { DeliveryTask, SubmitDelivery, Summary, Timeline } from '../types'
 const deliveryId = ref(1)
 const today = new Date().toISOString().slice(0, 10)
 const submission = reactive<SubmitDelivery>({ ossUri: 'oss://bucket/prefix/', pipelineCode: 'archive-delivery', deliveryDate: today,
-  deliveryBatch: '', targets: [{ targetCount: 100, vendorCode: 'alibaba', entityCode: 'jun' }] })
+  deliveryBatch: '', targets: [{ targetCount: 100, vendorCode: 'alibaba', entityCode: 'june' }] })
 const submitting = ref(false)
 const emptySummary: Summary = { deliveryStatus: 'SUBMITTED', taskTotal: 0, targetTotal: 0, succeeded: 0,
   blocked: 0, retrying: 0, waiting: 0, paused: 0, expired: 0, batchPackageTotal: 0, deliveredPackageCount: 0,

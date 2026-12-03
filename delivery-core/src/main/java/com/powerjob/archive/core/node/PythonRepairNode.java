@@ -46,6 +46,8 @@ public class PythonRepairNode implements NodeHandler {
         Path source = Path.of(mergedOutput.required("workspacePath").asText());
         int count = mergedOutput.required("requestCount").asInt();
         String namespace = deliveries.find(context.task().deliveryId()).orElseThrow().deliveryBatch();
+        // providerCode 绑定建任务时的实体快照，目录改码后重试仍产生与原 OSS 路径一致的内容。
+        String entityCode = context.task().entityCode();
         // 请求目录和 ID 属于原始来源事实；修复不再领取号段或为 UUID 等原值重新编号。
         Path target = Path.of(properties.getWorkRoot(), "delivery-" + context.task().deliveryId(),
                 "task-" + context.task().taskId(), "repair");
@@ -59,14 +61,14 @@ public class PythonRepairNode implements NodeHandler {
         List<String> command = new ArrayList<>(List.of(properties.getPythonCommand(),
                 NodeSupport.script(configs, context.node()), "--source", source.toString(), "--target", target.toString(),
                 "--delivery-date", context.task().deliveryDate().toString(),
-                "--entity-code", context.entity().entityCode(),
+                "--entity-code", entityCode,
                 "--max-bytes", Long.toString(maxPackageBytes),
                 "--output-name", context.task().newFileName(), "--original-name", context.task().originalFileName(),
                 "--merge-manifest", mergedOutput.required("manifestPath").asText(),
                 "--manifest", manifestPath.toString(), "--gzip-level", Integer.toString(gzipLevel)));
         log.info("Repair started deliveryId={} taskId={} processId={} sourceCount={} requestCount={} entityCode={} outputName={} maxPackageBytes={} gzipLevel={}",
                 context.task().deliveryId(), context.task().taskId(), context.processId(), context.sources().size(), count,
-                context.entity().entityCode(), context.task().newFileName(), maxPackageBytes, gzipLevel);
+                entityCode, context.task().newFileName(), maxPackageBytes, gzipLevel);
         JsonNode manifest;
         try {
             manifest = mapper.readTree(ProcessSupport.runJson(command, null, Duration.ofMinutes(10), "REPAIR_RESULT "));
@@ -85,17 +87,17 @@ public class PythonRepairNode implements NodeHandler {
         ObjectNode input = mapper.createObjectNode().put("schemaVersion", 1).put("nodeId", context.node().id())
                 .put("scriptPath", configs.script(context.node()))
                 .put("workspacePath", source.toAbsolutePath().toString()).put("sourceCount", context.sources().size())
-                .put("requestCount", count).put("entityCode", context.entity().entityCode())
+                .put("requestCount", count).put("entityCode", entityCode)
                 .put("vendorCode", context.entity().vendorCode());
         ObjectNode output = mapper.createObjectNode().put("schemaVersion", 1).put("nodeId", context.node().id())
-                .put("entityCode", context.entity().entityCode())
+                .put("entityCode", entityCode)
                 .put("localPath", manifest.required("artifactPath").asText()).put("sizeBytes", artifact.required("sizeBytes").asLong())
                 .put("sha256", artifact.required("sha256").asText()).put("requestCount", count)
                 .put("sourceCount", context.sources().size());
         output.set("timings", manifest.required("timings"));
         output.put("verifiedAt", Instant.now().toString());
         log.info("Repair succeeded deliveryId={} taskId={} processId={} entityCode={} sourceCount={} requestCount={} sizeBytes={} sha256={} artifact={}",
-                context.task().deliveryId(), context.task().taskId(), context.processId(), context.entity().entityCode(), context.sources().size(), count,
+                context.task().deliveryId(), context.task().taskId(), context.processId(), entityCode, context.sources().size(), count,
                 artifact.required("sizeBytes").asLong(), artifact.required("sha256").asText(), manifest.required("artifactPath").asText());
         return NodeResult.success(context.pipeline().successor(context.node().id()), input, output, patch);
     }

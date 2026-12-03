@@ -2,6 +2,7 @@ package com.powerjob.archive.core.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.BooleanNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.powerjob.archive.core.domain.DeliveryEntity;
 import com.powerjob.archive.core.domain.DeliverySubmit;
@@ -39,11 +40,15 @@ public class DeliverySubmissionService {
     }
 
     public Submission submit(SubmissionCommand command) {
+        // 只在父批次已封存且请求归属有效时创建子单，供准备任务按原有短事务领取整包。
         ObjectNode strategy = validateAndSnapshot(command);
         return transactions.execute(status -> {
             DeliverySubmit batch = deliveries.findBatchCreationForUpdate(command.deliveryBatch())
                     .orElseThrow(() -> new IllegalArgumentException("Create the OSS delivery batch before submitting deliveries"));
-            if (batch.discoveryCompletedAt() == null || !List.of("PROCESSING", "DELIVERED").contains(batch.status())) {
+            boolean groupScopedHold = BooleanNode.TRUE.equals(batch.batchExtension().get("historyReconciliation"))
+                    && List.of("BLOCKED", "PAUSED").contains(batch.status());
+            if (batch.discoveryCompletedAt() == null
+                    || (!List.of("PROCESSING", "DELIVERED").contains(batch.status()) && !groupScopedHold)) {
                 throw new IdempotencyConflictException("OSS batch planning must complete before delivery submission");
             }
             String batchSource = jdbc.queryForObject("SELECT oss_uri FROM ingest_source WHERE source_id=?", String.class, batch.sourceId());
@@ -56,6 +61,10 @@ public class DeliverySubmissionService {
             for (TargetCommand target : command.targets()) {
                 DeliveryEntity entity = deliveries.entityByBusinessCode(target.vendorCode(), target.entityCode());
                 if (!entity.enabled()) throw new IllegalArgumentException("Delivery entity is disabled: " + target.entityCode());
+                // 封存的历史回补父单保留聚合告警，故障组停提，其他实体的剩余整包可继续领取。
+                if (groupScopedHold && hasHeldPackages(batch.deliveryId(), entity.deliveryEntityId())) {
+                    throw new IdempotencyConflictException("Target FTP still has blocked or paused packages: " + target.entityCode());
+                }
                 boolean supported = resolved.pipeline().nodes().stream()
                         .anyMatch(node -> node.type().startsWith(entity.protocol().toLowerCase(java.util.Locale.ROOT) + "."));
                 if (!supported) throw new IllegalArgumentException("Pipeline does not support entity protocol " + entity.protocol());
@@ -71,6 +80,13 @@ public class DeliverySubmissionService {
             return new Submission(deliveryId, "SUBMITTED", command.deliveryDate(), resolved.cutoffAt(),
                     "BATCH_SUBMIT", batch.deliveryId());
         });
+    }
+
+    private boolean hasHeldPackages(long batchId, long entityId) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM delivery_batch
+                WHERE batch_delivery_id=? AND delivery_entity_id=? AND source_seq=1 AND status IN ('BLOCKED','PAUSED'))
+                """, Boolean.class, batchId, entityId));
     }
 
     private ObjectNode validateAndSnapshot(SubmissionCommand command) {

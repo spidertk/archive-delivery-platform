@@ -2,19 +2,25 @@
 
 ## 1. 拓扑
 
-`deploy/docker-compose.production.yml` 启动 PostgreSQL 16、MySQL 8.0.36、PowerJob Server 5.1.7、archive-server，以及同机 group1 的 8 个 Worker（`worker-1` 至 `worker-8`，默认组内并发 8）。隔离 ftp-june 仅在 `COMPOSE_PROFILES=embedded-ftp` 时启动；复用已有 FTP 时设置 `COMPOSE_PROFILES=` 并沿用其账户配置，不重复安装。PG 为跨机访问绑定 `0.0.0.0`，云安全组按实际访问方公网 IP `/32` 放通。PowerJob 管理/发现端口 7700 和 API 只绑定回环，同机 Worker 从 Compose 内网 `powerjob-server:7700` 发现服务，再通过 `powerjob-server:10010` 执行调度协议；内置 FTP 只在 Compose 内网开放。
+`deploy/docker-compose.production.yml` 启动 PostgreSQL 16、MySQL 8.0.36、PowerJob Server 5.1.7、archive-server，以及同机 group1 的 8 个 Worker（`worker-1` 至 `worker-8`，默认组内并发 8）。隔离 ftp-june 仅在 `COMPOSE_PROFILES=embedded-ftp` 时启动；复用已有 FTP 时设置 `COMPOSE_PROFILES=` 并沿用其账户配置。2026-11-30 切换后的中心 PostgreSQL、PowerJob 管理和调度端口均绑定回环，异机 Worker 经受限私网 SSH 转发访问。同机 Worker 使用 Compose 内网的 `powerjob-server:7700` 和 `powerjob-server:10010`，内置 FTP 在 Compose 内网提供服务。 [当前四机迁移登记](服务器信息/迁移信息.md)
 
 同机 Worker 共享本机 archive_data，不同服务器不共享目录。禁止 `down -v`、清库、清空 Bucket/FTP 或同名不同 SHA 覆盖。
 
 ## 2. 数据库迁移
 
-V25 建立批次交付模型，V29 合并来源监控事实表并提供只读看板，V30 将 FTP 实际文件名和实体业务日序号独立于 canonical 批次包名。当前生产入口核验 Flyway 至少成功应用 V30。复用运行服务时也须核对迁移及本次绑定的 PipelineVersion。 [V30 迁移](../delivery-core/src/main/resources/db/migration/V30__daily_ftp_file_identity.sql) · [近期验收](evidence/20261127-hao1118-paired-ge5-jun-2/verification.md)
+V25 建立批次交付模型，V29 合并来源监控事实表并提供只读看板，V30 将 FTP 实际文件名和实体业务日序号独立于 canonical 批次包名。复用运行服务时也须核对迁移及本次绑定的 PipelineVersion。 [V30 迁移](../delivery-core/src/main/resources/db/migration/V30__daily_ftp_file_identity.sql) · [近期验收](evidence/20261127-hao1118-paired-ge5-jun-2/verification.md)
 
 V31 增加批次内来源唯一约束。发布 V31 前先只读核对 `delivery_batch` 是否存在重复的 `(batch_delivery_id,data_id)`，发现重复时须核清历史交付再处理，迁移不修改已有来源或成品。 [V31 迁移](../delivery-core/src/main/resources/db/migration/V31__unique_batch_source.sql)
 
 V32 为手动交付汇总创建空回执表。交付通知接口发布时核对 archive-server 已应用 V32，并沿用 API 配置中的 `ARCHIVE_INGEST_MONITOR_WEBHOOK_URL`。 [V32 迁移](../delivery-core/src/main/resources/db/migration/V32__delivery_success_notification_receipt.sql) · [手动通知接口](production-operations.md#交付批次汇总通知)
 
 V33 在既有来源表增加归并字段和按采样时刻清理的部分索引。迁移仅建索引和列；部署新版且启用来源监控后，API 逐轮对超出 24 小时的 `SAMPLE` 先归并再清理。发布前备份来源记录及累计口径，回滚到旧 API 前按备份恢复所需历史，避免只从近期明细计算累计。 [V33 迁移](../delivery-core/src/main/resources/db/migration/V33__ingest_monitor_sample_retention.sql) · [采样保留](ingest-channel-monitor.md#采样保留)
+
+V34 在 `delivery_batch` 记录本批实际验证的来源定位和资格。全局来源 SHA 唯一，首次归档定位和已有批次资格继续有效。发布前备份 PostgreSQL，排空准备与执行，先让 API 验证迁移再滚动四机 Worker。首个重跑批次创建前，核对所有接单和执行 Worker 的实际 JAR 版本一致。 [V34 迁移](../delivery-core/src/main/resources/db/migration/V34__batch_source_locator.sql)
+
+2026-11-30 新中心实际完成 V34 迁移及四台 22 个 Worker 滚动更新。8 包历史重跑通过独立 OSS、FTP 和业务 SFTP 真实回验。 [生产验收](evidence/20261130-history-redelivery-plan/重跑计划列表.md#生产小量试跑结果)
+
+2026-12-01 新中心为 SHA 对账父单应用 V35，四机实际按 8／8／4／4 滚动发布。旧 PipelineVersion 的准备流程和已受理任务可按历史语义复核。新模式由版本 764 的 `reconciledSourceBucket` 开启，交付继续用版本 760。 [单父单切换证据](evidence/20261130-history-redelivery-plan/四机续跑调度与清理核验.md#单父批四组投产)
 
 - BATCH_CREATE 保存 OSS 批次总单，BATCH_SUBMIT 保存每次独立交付提交。
 - source_data.unique_key 固定为 sha256；delivery_batch 保存原始文件到合并包、实体、Worker 和消费提交的关系。
@@ -27,7 +33,7 @@ docker compose -f deploy/docker-compose.production.yml --env-file deploy/.env \
   "SELECT version,success FROM archive_delivery.flyway_schema_history ORDER BY installed_rank DESC LIMIT 3;"
 ```
 
-核对目标发布所需的迁移均已成功，三机 FTP 目录配额版本的生产验收为 V31。生产脚本的 V30 检查是最低门槛，更高版本可继续运行。渠道监控配置见 [ingest-channel-monitor.md](ingest-channel-monitor.md)。
+核对目标发布所需的迁移均已成功。当前生产黄金入口检查至少 V34。渠道监控配置见 [ingest-channel-monitor.md](ingest-channel-monitor.md)。
 
 ## 3. 受控配置
 
@@ -49,7 +55,7 @@ test ! -e deploy/.env && install -m 600 deploy/env.production.example deploy/.en
 ./scripts/production-registry.sh all
 ```
 
-执行从核验 Flyway 已成功应用 V30 开始。后续顺序为 PowerJob 通用调度 → 发布 archive-batch/archive-delivery → 来源/实体 → 真实预检 → 创建并规划一次 OSS 批次 → 每次独立提交和消费 → 有界等待 → 独立 OSS/FTP 验证和证据。
+执行从核验 Flyway 已成功应用 V34 开始。后续顺序为 PowerJob 通用调度 → 发布 archive-batch/archive-delivery → 来源/实体 → 真实预检 → 创建并规划一次 OSS 批次 → 每次独立提交和消费 → 有界等待 → 独立 OSS/FTP 验证和证据。
 
 批次创建执行真实 OSS 下载和装箱；交付执行 merge 请求目录、repair 按 entityCode 修复并只最终封包一次、qualify、OSS SDK PUT/HEAD/GET、FTP 上传下载核验。生产 gzipCompressLevel=5。
 

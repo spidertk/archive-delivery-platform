@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the historical delivery order ledger every five minutes
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=5min
+AccuracySec=10s
+Unit=archive-history-progress.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,29 @@
+[Unit]
+Description=Archive Delivery four-worker history recovery
+Wants=network-online.target
+After=network-online.target docker.service
+StartLimitIntervalSec=0
+ConditionPathExists=/opt/archive-delivery-control/history-recovery-2badbbd793e5/release-gate.json
+ConditionPathExists=/opt/archive-delivery-control/history-recovery-2badbbd793e5/representative-sftp.json
+ConditionPathExists=/opt/archive-delivery-control/history-recovery-2badbbd793e5/representative-independent.jsonl
+ConditionPathExists=!/opt/archive-delivery-control/history-recovery-2badbbd793e5/DRAIN
+ConditionPathExists=!/opt/archive-delivery-control/history-recovery-2badbbd793e5/requires-attention.json
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/archive-delivery-control/history-recovery-2badbbd793e5
+ExecStart=/usr/bin/python3 /opt/archive-history-recovery/production-history-recovery.py run --plan /opt/archive-history-recovery/plan --state /opt/archive-delivery-control/history-recovery-2badbbd793e5 --gate-file /opt/archive-delivery-control/history-recovery-2badbbd793e5/release-gate.json --representative-sftp /opt/archive-delivery-control/history-recovery-2badbbd793e5/representative-sftp.json --representative-independent /opt/archive-delivery-control/history-recovery-2badbbd793e5/representative-independent.jsonl --ssh-config /opt/archive-delivery-control/history-recovery-2badbbd793e5/worker-ssh.conf --automatic-planning
+Restart=on-failure
+RestartSec=90s
+RestartPreventExitStatus=1
+TimeoutStopSec=2500s
+KillMode=mixed
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

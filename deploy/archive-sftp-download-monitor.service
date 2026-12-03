@@ -1,0 +1,21 @@
+[Unit]
+Description=Report one daily archive SFTP result to WeCom
+Wants=network-online.target
+Requires=archive-sftp-audit.socket
+After=network-online.target archive-sftp-audit.socket
+StartLimitIntervalSec=10min
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -u /opt/archive-sftp-monitor/sftp-download-monitor.py run
+StateDirectory=archive-sftp-monitor
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=150
+Restart=on-failure
+RestartSec=60s
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes

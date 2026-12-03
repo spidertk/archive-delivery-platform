@@ -1,0 +1,11 @@
+[Unit]
+Description=Check archive SFTP from 02:00 to 07:00 Beijing time
+
+[Timer]
+OnCalendar=*-*-* 02..06:00,30:05 Asia/Shanghai
+OnCalendar=*-*-* 07:00:05 Asia/Shanghai
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

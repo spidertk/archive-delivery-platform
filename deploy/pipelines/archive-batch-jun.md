@@ -25,22 +25,37 @@
   "config": {
     "businessTimezone": "Asia/Shanghai",
     "deliveryCutoffTime": "02:00:00",
+    "reconciledSourceBucket": "sg-storage-20261013-6vmlk-01",
     "assignment": {
       "strategySource": "BATCH_PLANNING",
       "maxPackageBytes": 104857600,
       "entityWorkers": [
         {
           "vendorCode": "alibaba",
-          "entityCode": "jun-2",
+          "entityCode": "june-2",
           "workers": [
             {"workerGroup": "group1", "maxPackagesPerRound": 100}
           ]
         },
         {
           "vendorCode": "alibaba",
-          "entityCode": "jun",
+          "entityCode": "june",
           "workers": [
             {"workerGroup": "group2", "maxPackagesPerRound": 6000}
+          ]
+        },
+        {
+          "vendorCode": "alibaba",
+          "entityCode": "june-1",
+          "workers": [
+            {"workerGroup": "group3", "maxPackagesPerRound": 6000}
+          ]
+        },
+        {
+          "vendorCode": "alibaba",
+          "entityCode": "june-3",
+          "workers": [
+            {"workerGroup": "group4", "maxPackagesPerRound": 6000}
           ]
         }
       ]
@@ -71,13 +86,13 @@
 {
   "caseId": "archive-batch-jun",
   "pipelineCode": "archive-batch",
-  "ossUri": "oss://sg-storage-20261013-6vmlk/internal/gpt-sse-wire-fix-20261112-v1/products/",
+  "ossUri": "oss://sg-storage-20261013-6vmlk-01/internal/gpt-sse-wire-fix-20261112-v1/products/",
   "description": "创建真实 OSS 批次，随后由 archive-delivery 两次各消费 100 个预规划包并核验外部文件。",
   "targets": [
     {
       "targetCount": 50,
       "vendorCode": "alibaba",
-      "entityCode": "jun-2",
+      "entityCode": "june-2",
       "accountName": "root",
       "workerGroup": "group1",
       "host": "ftp-june",
@@ -88,7 +103,7 @@
     {
       "targetCount": 50,
       "vendorCode": "alibaba",
-      "entityCode": "jun",
+      "entityCode": "june",
       "accountName": "root",
       "workerGroup": "group2",
       "host": "replace-ftp-host",
@@ -110,7 +125,8 @@
 ## 人工 Review 检查
 
 - 批次 Pipeline 是否只设置 maxPackageBytes 上限，不设置合并包下限，并维护实体到 Worker 的容量映射。
-- 是否完整下载真实 OSS 原始包并按 SHA 维护 source_data.unique_key。
+- 是否完整读取真实 OSS 原始包并按 SHA 维护 source_data.unique_key。
+- 精确范围按 `ossUri` 指定同桶 `*.archive-sources.json`。纠错清单 V1 有序绑定对象键、大小、ETag 和 SHA-256。新来源清单 V2 有序绑定对象键、大小和 ETag，通过条件 GET 流式计算 SHA-256。来源核验完成后装箱和规划。
 - 是否按每台机器 maxPackagesPerRound 轮询规划全部 delivery_batch 包。
 - 两次交付是否消费不同包名，原始文件数、任务数、批次数和状态是否一致。
 

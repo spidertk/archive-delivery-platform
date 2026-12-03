@@ -1,4 +1,4 @@
-# 黄金流水线：alibaba/jun 单包真实交付
+# 黄金流水线：alibaba 真实交付
 
 ## Review 元数据
 
@@ -107,7 +107,7 @@
       "next": "ftpDownloadVerify",
       "config": {
         "endpoint": "https://oss-ap-southeast-1-internal.aliyuncs.com",
-        "bucket": "sg-storage-20261013-6vmlk",
+        "bucket": "sg-storage-20261013-6vmlk-01",
         "prefix": "{accountName}/{deliveryDate}-{deliveryBatch}-{accountName}/{providerCode}/{entityCode}",
         "useFtpFileName": true,
         "accessKeyId": "replace-access-key",
@@ -141,13 +141,13 @@
 {
   "caseId": "archive-delivery-jun",
   "pipelineCode": "archive-delivery",
-  "ossUri": "oss://sg-storage-20261013-6vmlk/internal/gpt-sse-wire-fix-20261112-v1/products/",
+  "ossUri": "oss://sg-storage-20261013-6vmlk-01/internal/gpt-sse-wire-fix-20261112-v1/products/",
   "description": "消费 archive-batch 预规划的真实来源包，独立核对两组 OSS 与 FTP 成品同名及实际文件事实。",
   "targets": [
     {
       "targetCount": 50,
       "vendorCode": "alibaba",
-      "entityCode": "jun-2",
+      "entityCode": "june-2",
       "accountName": "root",
       "workerGroup": "group1",
       "host": "ftp-june",
@@ -158,7 +158,7 @@
     {
       "targetCount": 50,
       "vendorCode": "alibaba",
-      "entityCode": "jun",
+      "entityCode": "june",
       "accountName": "root",
       "workerGroup": "group2",
       "host": "replace-ftp-host",
@@ -191,6 +191,6 @@
 - 生产是否独立验证 SOURCE_GET、TARGET_GET、FTP_GET、SIZE_SHA 和 NO_PARTIAL。
 - 是否保留实际 deliveryId/taskId、PipelineVersion、外部 URI、size/SHA 和证据目录。
 
-FTP 日期清理同时受节点的北京时间 07:00 时窗约束：07:00 前只正常交付、保持同机锁并前移日期水位，保留其他日期供下载；07:00 后才删除其他合法日期目录。非日期目录及 OSS 历史保留，旧日期重试不能清理较新日期。
+北京时间 02:00–10:00，交付节点可发布全新文件并只读回验，已有同包暂存按窗口结束时间重试。旧日期维护由目标机在 10:00 起下一次提交前执行，核对业务日、同机账户锁、在途任务和文件身份。非日期目录及 OSS 历史保留。
 
 本次 FTP 约束：每台 FTP 当日各自从 1 跨提交累计（不是两台共享序列），单台所有目录实际文件及在途最多 6000；包来源不重复。保留原始顺序和包边界，仅经已排空校验后的运维入口调整未领取包归属。编号修正逐包真实 GET/SHA，历史 Pipeline 和节点结果不改。

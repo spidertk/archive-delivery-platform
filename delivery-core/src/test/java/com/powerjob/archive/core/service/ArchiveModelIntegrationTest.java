@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.powerjob.archive.core.domain.BatchPackage;
 import com.powerjob.archive.core.domain.DeliverySubmit;
 import com.powerjob.archive.core.domain.DeliveryTask;
+import com.powerjob.archive.core.domain.DiscoveredObject;
 import com.powerjob.archive.core.domain.SourceData;
 import com.powerjob.archive.core.pipeline.PipelineRepository;
 import com.powerjob.archive.core.repository.DeliveryBatchRepository;
@@ -63,7 +64,7 @@ class ArchiveModelIntegrationTest {
     @Test void currentBaselineIsIdempotentAndContainsOnlyBatchLineage() {
         int before = jdbc.queryForObject("SELECT count(*) FROM information_schema.tables WHERE table_schema='archive_delivery'", Integer.class);
         Flyway.configure().dataSource(dataSource).schemas("archive_delivery").defaultSchema("archive_delivery").load().migrate();
-        assertEquals("33", jdbc.queryForObject("SELECT max(version) FROM archive_delivery.flyway_schema_history WHERE success", String.class));
+        assertEquals("35", jdbc.queryForObject("SELECT max(version) FROM archive_delivery.flyway_schema_history WHERE success", String.class));
         assertEquals(before, jdbc.queryForObject("SELECT count(*) FROM information_schema.tables WHERE table_schema='archive_delivery'", Integer.class));
         assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM information_schema.tables WHERE table_schema='archive_delivery' " +
                 "AND table_name='delivery_mapping'", Integer.class));
@@ -95,12 +96,66 @@ class ArchiveModelIntegrationTest {
         }
     }
 
+    @Test void replaySharesSourceIdentityButKeepsItsOwnLocatorAndQualification() {
+        // 首批模拟 V34 前计划。重跑读取同一内容的新桶/版本，且历史资格保持原批次归属。
+        long originalBatch = insertBatch(), replayBatch = insertBatch(), entity = ids.incrementAndGet();
+        insertEntity(entity, "VENDOR-" + entity, "jun");
+        var deliveries = new DeliveryRepository(jdbc, mapper);
+        var sources = new SourceDataRepository(jdbc, mapper);
+        var packages = new DeliveryBatchRepository(jdbc, mapper);
+        var tasks = new DeliveryTaskRepository(jdbc, transactions, packages, sources, new FtpFileNameAllocator(jdbc));
+        String sha = "d".repeat(64), packageName = "batch_0000001.tar.gz";
+        var original = sources.insertDiscovered(originalBatch,
+                new DiscoveredObject("old-bucket", "prefix/original.tar.gz", "old-version", "old-etag", 10, sha, "/old/cache"));
+        var replay = sources.insertDiscovered(replayBatch,
+                new DiscoveredObject("new-bucket", "pilot/replay.tar.gz", "new-version", "new-etag", 10, sha, "/new/cache"));
+        assertEquals(original.dataId(), replay.dataId());
+        var source = sources.findById(original.dataId()).orElseThrow();
+        packages.insertPlanned(originalBatch, source, "BATCH-" + originalBatch, source.originalFileName(), packageName,
+                1, entity, "jun", "group1", null);
+        var withSecret = replay.sourceLocator().deepCopy().put("secret", "fixture");
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () -> packages.insertPlanned(
+                replayBatch, source, "BATCH-" + replayBatch, "replay.tar.gz", packageName, 1, entity, "jun", "group1", withSecret));
+        packages.insertPlanned(replayBatch, source, "BATCH-" + replayBatch, "replay.tar.gz", packageName,
+                1, entity, "jun", "group1", replay.sourceLocator());
+        var planned = new BatchPackage(packageName, "group1", 1, 10);
+        long originalSubmit = insertSubmission(originalBatch, entity, 1), replaySubmit = insertSubmission(replayBatch, entity, 1);
+        long originalTask = tasks.createPlanned(deliveries.find(originalSubmit).orElseThrow(), planned,
+                deliveries.entity(entity), "sourceDownload");
+        long replayTask = tasks.createPlanned(deliveries.find(replaySubmit).orElseThrow(), planned,
+                deliveries.entity(entity), "sourceDownload");
+        transactions.executeWithoutResult(status -> {
+            new DeliveryProjectionService(jdbc).lockBatch(originalSubmit);
+            sources.markSourcesQualified(originalTask, "BATCH-" + originalBatch);
+        });
+        var beforeReplay = sources.byTaskId(replayTask).get(0);
+        assertEquals("PENDING", beforeReplay.qualification());
+        assertEquals("", beforeReplay.requestNamespace());
+        assertEquals("oss://new-bucket/pilot/replay.tar.gz", beforeReplay.sourceUri());
+        assertEquals("new-version", beforeReplay.sourceVersion());
+        assertEquals("/new/cache", beforeReplay.cachePath());
+        assertEquals(beforeReplay, sources.byBatchPackage(replayBatch, packageName).get(0));
+
+        transactions.executeWithoutResult(status -> {
+            new DeliveryProjectionService(jdbc).lockBatch(replaySubmit);
+            sources.markSourcesQualified(replayTask, "BATCH-" + replayBatch);
+        });
+        var replaySource = sources.byTaskId(replayTask).get(0);
+        assertEquals("QUALIFIED", replaySource.qualification());
+        assertEquals("BATCH-" + replayBatch, replaySource.requestNamespace());
+        var historical = sources.byTaskId(originalTask).get(0);
+        assertEquals("BATCH-" + originalBatch, historical.requestNamespace());
+        assertEquals("oss://old-bucket/prefix/original.tar.gz", historical.sourceUri());
+        assertEquals("/old/cache", historical.cachePath());
+        assertEquals(historical, sources.findById(original.dataId()).orElseThrow());
+    }
+
     @Test void aSharedBatchCanOnlyBeConsumedByThePlannedFtpAccounts() throws Exception {
         // 三个独立 FTP 共同使用一个 BATCH_CREATE，覆盖重复规划、错误领取和并发领取。
         long batch = insertBatch();
         var deliveries = new DeliveryRepository(jdbc, mapper);
         var sources = new SourceDataRepository(jdbc, mapper);
-        var packages = new DeliveryBatchRepository(jdbc);
+        var packages = new DeliveryBatchRepository(jdbc, mapper);
         var tasks = new DeliveryTaskRepository(jdbc, transactions, packages, sources, new FtpFileNameAllocator(jdbc));
         var preparation = new DeliveryPreparationService(jdbc, transactions, mapper, deliveries, packages,
                 tasks, new DeliveryEventRepository(jdbc, mapper), new DeliveryProjectionService(jdbc), new PipelineRepository(mapper));
@@ -115,13 +170,13 @@ class ArchiveModelIntegrationTest {
                 var source = sources.findById(insertSource(batch, "ftp-" + ftp + "-part-" + number, 10)).orElseThrow();
                 sourceIds.add(source.dataId());
                 packages.insertPlanned(batch, source, "BATCH-" + batch, source.originalFileName(),
-                        String.format("batch_%07d.tar.gz", index * 2 + number), 1, ftp, "jun", group);
+                        String.format("batch_%07d.tar.gz", index * 2 + number), 1, ftp, "jun", group, null);
             }
             submissionIds.add(insertSubmission(batch, ftp, 2));
         }
         var first = sources.findById(sourceIds.get(0)).orElseThrow();
         assertThrows(DuplicateKeyException.class, () -> packages.insertPlanned(batch, first, "BATCH-" + batch,
-                "duplicate-alias.tar.gz", "batch_0000007.tar.gz", 1, ftpIds.get(1), "jun", "group2"));
+                "duplicate-alias.tar.gz", "batch_0000007.tar.gz", 1, ftpIds.get(1), "jun", "group2", null));
         assertEquals(6, packages.byBatch(batch).size());
         markBatchPlanned(batch);
 
@@ -155,7 +210,7 @@ class ArchiveModelIntegrationTest {
         // 不干涉独立业务批次引用同一归档内容的既有模型。
         long secondBatch = insertBatch();
         packages.insertPlanned(secondBatch, first, "BATCH-" + secondBatch, first.originalFileName(),
-                firstPackage.newFileName(), 1, ftpIds.get(0), "jun", "group1");
+                firstPackage.newFileName(), 1, ftpIds.get(0), "jun", "group1", null);
         assertEquals(first.dataId(), packages.byBatch(secondBatch).get(0).dataId());
     }
 
@@ -165,13 +220,13 @@ class ArchiveModelIntegrationTest {
         insertEntity(entityId, "VENDOR-" + entityId, "jun");
         DeliveryRepository deliveries = new DeliveryRepository(jdbc, mapper);
         SourceDataRepository sources = new SourceDataRepository(jdbc, mapper);
-        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc);
+        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc, mapper);
         DeliveryTaskRepository tasks = new DeliveryTaskRepository(jdbc, transactions, batches, sources, new com.powerjob.archive.core.service.FtpFileNameAllocator(jdbc));
         for (int sequence = 1; sequence <= 4; sequence++) {
             SourceData source = sources.findById(insertSource(batchId, "two-submit-" + sequence, 10)).orElseThrow();
             String name = String.format("batch_%07d.tar.gz", sequence);
             batches.insertPlanned(batchId, source, "BATCH-" + batchId, source.originalFileName(), name, 1,
-                    entityId, "jun", sequence <= 2 ? "group1" : "group2");
+                    entityId, "jun", sequence <= 2 ? "group1" : "group2", null);
         }
         markBatchPlanned(batchId);
         DeliverySubmissionService submission = new DeliverySubmissionService(jdbc, transactions, mapper, deliveries,
@@ -222,18 +277,111 @@ class ArchiveModelIntegrationTest {
         assertThrows(IdempotencyConflictException.class, () -> submission.submit(command));
     }
 
+    @Test void reconciledBatchContinuesAcrossHealthyGroupsAndCountsWholePackages() throws Exception {
+        // 四组共享封存父单。一组暂停后验证其余三组能并发提交；多来源包只计一次交付。
+        long batch = insertBatch();
+        var deliveries = new DeliveryRepository(jdbc, mapper);
+        var sources = new SourceDataRepository(jdbc, mapper);
+        var batches = new DeliveryBatchRepository(jdbc, mapper);
+        var tasks = new DeliveryTaskRepository(jdbc, transactions, batches, sources, new FtpFileNameAllocator(jdbc));
+        var projections = new DeliveryProjectionService(jdbc);
+        var events = new DeliveryEventRepository(jdbc, mapper);
+        var pipelines = new PipelineRepository(mapper);
+        var submission = new DeliverySubmissionService(jdbc, transactions, mapper, deliveries, events, pipelines);
+        var preparation = new DeliveryPreparationService(jdbc, transactions, mapper, deliveries, batches, tasks,
+                events, projections, pipelines);
+        var commands = new java.util.ArrayList<DeliverySubmissionService.SubmissionCommand>();
+        int packageIndex = 0;
+        for (String code : List.of("june", "june-1", "june-2", "june-3")) {
+            long id = ids.incrementAndGet();
+            String vendor = "VENDOR-" + id;
+            String group = "group" + (commands.size() + 1);
+            insertEntity(id, vendor, code, group);
+            for (int number = 0; number < ("june".equals(code) ? 2 : 1); number++) {
+                String name = String.format("batch_%07d.tar.gz", ++packageIndex);
+                for (int seq = 1; seq <= 2; seq++) {
+                    SourceData source = sources.findById(insertSource(batch, "reconciled-" + name + "-" + seq, 10)).orElseThrow();
+                    batches.insertPlanned(batch, source, "BATCH-" + batch, source.originalFileName(), name,
+                            seq, id, code, group, null);
+                }
+            }
+            commands.add(new DeliverySubmissionService.SubmissionCommand("oss://bucket/prefix/" + batch + "/",
+                    "archive-delivery", LocalDate.now().plusDays(1), "BATCH-" + batch,
+                    List.of(new DeliverySubmissionService.TargetCommand(1, vendor, code))));
+        }
+        markBatchPlanned(batch);
+        long heldChild = submission.submit(commands.get(0)).deliveryId();
+        preparation.prepare(heldChild);
+        long heldTask = tasks.byDelivery(heldChild).get(0).taskId();
+        transactions.executeWithoutResult(status -> {
+            projections.lockBatch(heldChild);
+            jdbc.update("UPDATE delivery_task SET execution_status='BLOCKED' WHERE task_id=?", heldTask);
+            projections.refresh(heldChild);
+        });
+        assertEquals("BLOCKED", status(batch));
+        assertThrows(IdempotencyConflictException.class, () -> submission.submit(commands.get(1)));
+
+        jdbc.update("UPDATE delivery_submit SET batch_extension=jsonb_set(batch_extension,'{historyReconciliation}','true')"
+                + " WHERE delivery_id=?", batch);
+        projections.refresh(batch);
+        transactions.executeWithoutResult(status -> {
+            projections.lockBatch(heldChild);
+            jdbc.update("UPDATE delivery_task SET execution_status='PAUSED' WHERE task_id=?", heldTask);
+            projections.refresh(heldChild);
+        });
+        assertEquals("PAUSED", status(batch));
+        assertThrows(IdempotencyConflictException.class, () -> submission.submit(commands.get(0)));
+
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var others = commands.subList(1, 4).stream().map(command -> pool.submit(() -> {
+                long child = submission.submit(command).deliveryId();
+                preparation.prepare(child);
+                long task = tasks.byDelivery(child).get(0).taskId();
+                transactions.executeWithoutResult(status -> {
+                    projections.lockBatch(child);
+                    jdbc.update("UPDATE delivery_task SET execution_status='SUCCEEDED' WHERE task_id=?", task);
+                    projections.refresh(child);
+                    projections.refresh(child);
+                });
+                return status(child);
+            })).toList();
+            for (var completed : others) assertEquals("DELIVERED", completed.get(15, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+        assertEquals("PAUSED", status(batch));
+        assertEquals(3, deliveries.find(batch).orElseThrow().batchExtension().required("packageCount").asInt());
+        transactions.executeWithoutResult(status -> {
+            projections.lockBatch(heldChild);
+            jdbc.update("UPDATE delivery_task SET execution_status='SUCCEEDED' WHERE task_id=?", heldTask);
+            projections.refresh(heldChild);
+        });
+        assertEquals("PROCESSING", status(batch));
+        assertEquals(4, deliveries.find(batch).orElseThrow().batchExtension().required("packageCount").asInt());
+        long finalChild = submission.submit(commands.get(0)).deliveryId();
+        preparation.prepare(finalChild);
+        transactions.executeWithoutResult(status -> {
+            projections.lockBatch(finalChild);
+            jdbc.update("UPDATE delivery_task SET execution_status='SUCCEEDED' WHERE delivery_id=?", finalChild);
+            projections.refresh(finalChild);
+        });
+        assertEquals("DELIVERED", status(batch));
+        assertEquals(5, deliveries.find(batch).orElseThrow().batchExtension().required("packageCount").asInt());
+    }
+
     @Test void pauseRetryAndRolloverKeepDeliveryBatchSources() {
         long batchId = insertBatch();
         long entityId = ids.incrementAndGet();
         insertEntity(entityId, "VENDOR-" + entityId, "jun");
         DeliveryRepository deliveries = new DeliveryRepository(jdbc, mapper);
         SourceDataRepository sources = new SourceDataRepository(jdbc, mapper);
-        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc);
+        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc, mapper);
         DeliveryTaskRepository tasks = new DeliveryTaskRepository(jdbc, transactions, batches, sources, new com.powerjob.archive.core.service.FtpFileNameAllocator(jdbc));
         long submitId = insertSubmission(batchId, entityId, 1);
         SourceData source = sources.findById(insertSource(batchId, "operations", 10)).orElseThrow();
         batches.insertPlanned(batchId, source, "BATCH-" + batchId, source.originalFileName(), "batch_0000001.tar.gz", 1,
-                entityId, "jun", "group1");
+                entityId, "jun", "group1", null);
         long taskId = tasks.createPlanned(deliveries.find(submitId).orElseThrow(),
                 new BatchPackage("batch_0000001.tar.gz", "group1", 1, 10), deliveries.entity(entityId), "sourceDownload");
         jdbc.update("UPDATE delivery_submit SET discovery_completed_at=now() WHERE delivery_id=?", submitId);
@@ -278,7 +426,7 @@ class ArchiveModelIntegrationTest {
         insertEntity(entityId, "VENDOR-" + entityId, "jun");
         DeliveryRepository deliveries = new DeliveryRepository(jdbc, mapper);
         SourceDataRepository sources = new SourceDataRepository(jdbc, mapper);
-        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc);
+        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc, mapper);
         DeliveryTaskRepository tasks = new DeliveryTaskRepository(jdbc, transactions, batches, sources, new com.powerjob.archive.core.service.FtpFileNameAllocator(jdbc));
         long submitId = insertSubmission(batchId, entityId, 1);
         List<SourceData> planned = new java.util.ArrayList<>();
@@ -286,7 +434,7 @@ class ArchiveModelIntegrationTest {
             SourceData source = sources.findById(insertSource(batchId, "overflow-" + index, index * 10L)).orElseThrow();
             planned.add(source);
             batches.insertPlanned(batchId, source, "BATCH-" + batchId, source.originalFileName(),
-                    "batch_0000001.tar.gz", index, entityId, "jun", "group1");
+                    "batch_0000001.tar.gz", index, entityId, "jun", "group1", null);
         }
         long taskId = tasks.createPlanned(deliveries.find(submitId).orElseThrow(),
                 new BatchPackage("batch_0000001.tar.gz", "group1", 4, 100), deliveries.entity(entityId), "sourceDownload");
@@ -328,14 +476,14 @@ class ArchiveModelIntegrationTest {
         String group = "capacity" + entityId;
         DeliveryRepository deliveries = new DeliveryRepository(jdbc, mapper);
         SourceDataRepository sources = new SourceDataRepository(jdbc, mapper);
-        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc);
+        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc, mapper);
         DeliveryTaskRepository tasks = new DeliveryTaskRepository(jdbc, transactions, batches, sources, new com.powerjob.archive.core.service.FtpFileNameAllocator(jdbc));
         long submitId = insertSubmission(batchId, entityId, 4);
         for (int index = 1; index <= 4; index++) {
             SourceData source = sources.findById(insertSource(batchId, "capacity-" + index, 10)).orElseThrow();
             String name = String.format("batch_%07d.tar.gz", index);
             batches.insertPlanned(batchId, source, "BATCH-" + batchId, source.originalFileName(), name,
-                    1, entityId, "jun", group);
+                    1, entityId, "jun", group, null);
             tasks.createPlanned(deliveries.find(submitId).orElseThrow(), new BatchPackage(name, group, 1, 10),
                     deliveries.entity(entityId), "sourceDownload");
         }
@@ -367,7 +515,7 @@ class ArchiveModelIntegrationTest {
         insertEntity(entityId, "VENDOR-" + entityId, "jun");
         DeliveryRepository deliveries = new DeliveryRepository(jdbc, mapper);
         SourceDataRepository sources = new SourceDataRepository(jdbc, mapper);
-        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc);
+        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc, mapper);
         DeliveryTaskRepository tasks = new DeliveryTaskRepository(jdbc, transactions, batches, sources, new com.powerjob.archive.core.service.FtpFileNameAllocator(jdbc));
         DeliveryProjectionService projections = new DeliveryProjectionService(jdbc);
         List<Long> submits = List.of(insertSubmission(batchId, entityId, 4), insertSubmission(batchId, entityId, 4));
@@ -377,7 +525,7 @@ class ArchiveModelIntegrationTest {
             for (int sequence = 1; sequence <= 4; sequence++) {
                 SourceData source = sources.findById(insertSource(batchId, "projection-" + index + "-" + sequence, 10)).orElseThrow();
                 batches.insertPlanned(batchId, source, "BATCH-" + batchId, source.originalFileName(), name,
-                        sequence, entityId, "jun", "group1");
+                        sequence, entityId, "jun", "group1", null);
             }
             long submitId = submits.get(index / 4);
             long taskId = tasks.createPlanned(deliveries.find(submitId).orElseThrow(),
@@ -425,12 +573,12 @@ class ArchiveModelIntegrationTest {
         String group = "interrupt" + entityId;
         DeliveryRepository deliveries = new DeliveryRepository(jdbc, mapper);
         SourceDataRepository sources = new SourceDataRepository(jdbc, mapper);
-        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc);
+        DeliveryBatchRepository batches = new DeliveryBatchRepository(jdbc, mapper);
         DeliveryTaskRepository tasks = new DeliveryTaskRepository(jdbc, transactions, batches, sources, new com.powerjob.archive.core.service.FtpFileNameAllocator(jdbc));
         long submitId = insertSubmission(batchId, entityId, 1);
         SourceData source = sources.findById(insertSource(batchId, "interrupted", 10)).orElseThrow();
         batches.insertPlanned(batchId, source, "BATCH-" + batchId, source.originalFileName(), "batch_0000001.tar.gz",
-                1, entityId, "jun", group);
+                1, entityId, "jun", group, null);
         long taskId = tasks.createPlanned(deliveries.find(submitId).orElseThrow(),
                 new BatchPackage("batch_0000001.tar.gz", group, 1, 10), deliveries.entity(entityId), "sourceDownload");
         markBatchPlanned(batchId);
@@ -488,11 +636,11 @@ class ArchiveModelIntegrationTest {
         long submit = insertSubmission(batch, entityId, 1);
         var deliveries = new DeliveryRepository(jdbc, mapper);
         var sources = new SourceDataRepository(jdbc, mapper);
-        var batches = new DeliveryBatchRepository(jdbc);
+        var batches = new DeliveryBatchRepository(jdbc, mapper);
         var tasks = new DeliveryTaskRepository(jdbc, transactions, batches, sources, new com.powerjob.archive.core.service.FtpFileNameAllocator(jdbc));
         var source = sources.findById(insertSource(batch, "endpoint-repair", 10)).orElseThrow();
         batches.insertPlanned(batch, source, "BATCH-" + batch, source.originalFileName(), "batch_0000001.tar.gz",
-                1, entityId, "jun", "group1");
+                1, entityId, "jun", "group1", null);
         tasks.createPlanned(deliveries.find(submit).orElseThrow(), new BatchPackage("batch_0000001.tar.gz", "group1", 1, 10),
                 deliveries.entity(entityId), "sourceDownload");
         var next = replacement.deepCopy().put("host", "localhost");
@@ -508,10 +656,10 @@ class ArchiveModelIntegrationTest {
         insertEntity(entityId, "VENDOR-" + entityId, "jun");
         var deliveries = new DeliveryRepository(jdbc, mapper);
         var sources = new SourceDataRepository(jdbc, mapper);
-        var batches = new DeliveryBatchRepository(jdbc);
+        var batches = new DeliveryBatchRepository(jdbc, mapper);
         var source = sources.findById(insertSource(batch, "next-date", 10)).orElseThrow();
         batches.insertPlanned(batch, source, "BATCH-" + batch, source.originalFileName(), "batch_0000001.tar.gz",
-                1, entityId, "jun", "group1");
+                1, entityId, "jun", "group1", null);
         markBatchPlanned(batch);
         LocalDate date = LocalDate.now().plusDays(1);
         var service = new DeliverySubmissionService(jdbc, transactions, mapper, deliveries,
@@ -561,10 +709,10 @@ class ArchiveModelIntegrationTest {
         long batch=insertBatch(), one=ids.incrementAndGet(),two=ids.incrementAndGet();
         insertEntity(one,"VENDOR-"+one,"jun");insertEntity(two,"VENDOR-"+two,"jun");
         var sources=new SourceDataRepository(jdbc,mapper);
-        var packages=new DeliveryBatchRepository(jdbc);
+        var packages=new DeliveryBatchRepository(jdbc, mapper);
         for(int i=1;i<=4;i++) {
             var source=sources.findById(insertSource(batch,"redistribute-"+i,10L*i)).orElseThrow();
-            packages.insertPlanned(batch,source,"BATCH-"+batch,source.originalFileName(),String.format("batch_%07d.tar.gz",i),1,one,"jun","group1");
+            packages.insertPlanned(batch,source,"BATCH-"+batch,source.originalFileName(),String.format("batch_%07d.tar.gz",i),1,one,"jun","group1", null);
         }
         markBatchPlanned(batch);
         String original=jdbc.queryForObject("SELECT definition::text FROM pipeline_version WHERE pipeline_version_id=2",String.class);
@@ -592,12 +740,12 @@ class ArchiveModelIntegrationTest {
 
     @Test void verifiedNamingReceiptChangesAliasWithoutChangingCanonicalPackageOrHistoricalResult() {
         long batch=insertBatch(), entity=ids.incrementAndGet();insertEntity(entity,"VENDOR-"+entity,"jun");
-        var sources=new SourceDataRepository(jdbc,mapper);var packages=new DeliveryBatchRepository(jdbc);
+        var sources=new SourceDataRepository(jdbc,mapper);var packages=new DeliveryBatchRepository(jdbc, mapper);
         var tasks=new DeliveryTaskRepository(jdbc,transactions,packages,sources,new FtpFileNameAllocator(jdbc));
         var deliveries=new DeliveryRepository(jdbc,mapper);
         var source=sources.findById(insertSource(batch,"naming-receipt",10)).orElseThrow();
         String canonical="batch_0000101.tar.gz",sha="b".repeat(64);
-        packages.insertPlanned(batch,source,"BATCH-"+batch,source.originalFileName(),canonical,1,entity,"jun","group1");
+        packages.insertPlanned(batch,source,"BATCH-"+batch,source.originalFileName(),canonical,1,entity,"jun","group1", null);
         long submit=insertSubmission(batch,entity,1);
         long task=tasks.createPlanned(deliveries.find(submit).orElseThrow(),new BatchPackage(canonical,"group1",1,10),deliveries.entity(entity),"sourceDownload");
         jdbc.update("UPDATE delivery_task SET ftp_sequence=NULL,ftp_file_name=?,execution_status='SUCCEEDED' WHERE task_id=?",canonical,task);
@@ -637,6 +785,31 @@ class ArchiveModelIntegrationTest {
             assertThrows(IllegalStateException.class,()->transactions.execute(status->{names.allocate(day,two);throw new IllegalStateException("rollback");}));
             assertEquals(2L,transactions.execute(status->names.allocate(day,two)).sequence());
         } finally { executor.shutdownNow(); }
+    }
+
+    @Test void reconciledHistoryUsesArchivedShaAndRejectsExistingClaims() {
+        // 镜像导入只能引用既有源事实。期内领取后的相同 SHA 和错误大小都会让插入失败。
+        long old = insertBatch();
+        long first = insertBatch();
+        long second = insertBatch();
+        long entity = ids.incrementAndGet();
+        insertEntity(entity, "VENDOR-" + entity, "jun");
+        long source = insertSource(old, "history-reconciliation", 35);
+        String sha = jdbc.queryForObject("SELECT sha256 FROM source_data WHERE data_id=?", String.class, source);
+        var row = mapper.createObjectNode().put("sha", sha).put("size_bytes", 35)
+                .put("file_name", "original.tar.gz").put("pack_name", "batch_0000001.tar.gz")
+                .put("seq", 1).put("entity_id", entity).put("entity_code", "jun").put("worker_group", "group1");
+        row.putObject("locator").put("schemaVersion", 1)
+                .put("sourceUri", "oss://mirror/internal/raw/products/original.tar.gz").put("sourceVersion", "etag");
+        var rows = mapper.createArrayNode().add(row);
+        var batches = new DeliveryBatchRepository(jdbc, mapper);
+        var lowerBound = OffsetDateTime.now().minusDays(1);
+        batches.insertReconciledPart(first, "BATCH-" + first, rows, lowerBound);
+        assertEquals(source, batches.byBatch(first).get(0).dataId());
+        var child = insertSubmission(first, entity, 1);
+        assertEquals(1, batches.assign(first, "batch_0000001.tar.gz", child, entity, "group1"));
+        assertThrows(IllegalArgumentException.class, () -> batches.insertReconciledPart(second, "BATCH-" + second, rows, lowerBound));
+        assertTrue(batches.byBatch(second).isEmpty());
     }
 
     private long insertBatch() {

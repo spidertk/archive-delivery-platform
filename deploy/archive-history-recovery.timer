@@ -1,0 +1,11 @@
+[Unit]
+Description=Start the history recovery after the Beijing business date rolls over
+
+[Timer]
+OnCalendar=2026-12-01 02:00:00 Asia/Shanghai
+AccuracySec=1s
+Persistent=true
+Unit=archive-history-recovery.service
+
+[Install]
+WantedBy=timers.target

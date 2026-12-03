@@ -1,0 +1,19 @@
+[Unit]
+Description=Read-only ledger for original orders in archive history recovery
+After=docker.service
+ConditionPathExists=/opt/archive-delivery-control/history-recovery-2badbbd793e5/release-gate.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=90s
+NoNewPrivileges=true
+PrivateTmp=true
+Environment=PYTHONDONTWRITEBYTECODE=1
+StateDirectory=archive-history-progress
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/archive-history-recovery/production-history-progress.py --plan /opt/archive-history-recovery/plan --evidence /opt/archive-history-recovery/progress-input --release-gate /opt/archive-delivery-control/history-recovery-2badbbd793e5/release-gate.json --controller-state /opt/archive-delivery-control/history-recovery-2badbbd793e5 --output /var/lib/archive-history-progress --manual-oss /opt/archive-history-recovery/progress-input/manual-oss.jsonl --production

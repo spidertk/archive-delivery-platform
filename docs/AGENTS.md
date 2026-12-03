@@ -8,7 +8,13 @@
 - `production-jun-runbook.md`：生产 Compose、alibaba/jun 历史自动流水线示例和证据清单；当前 jun-2 资源档链接到 jun-2-capacity.md。
 - `production-operations.md`：日常状态、磁盘、故障、升级和外部复核。
 - 同文档记录模型手动调用、按业务日和实体展示的交付通知、整批与回读门禁，以及企业微信回执的核对口径。 [交付批次汇总通知](production-operations.md#交付批次汇总通知)
-- 同文档记录单机续交的本地只读波次回放、工作卷与 FTP 分盘取证、真实回验分段计时及 02:00 至 07:00 下载保护边界。
+- [新交付机 SFTP 下载监控](production-operations.md#新交付机-sftp-下载监控) 记录四台 02:00–07:00 的单次结果、07:00 缺项告警及全天逐包明细导出。 [上线与下载对账](evidence/20261130-sftp-download-monitor.md)
+- [四机性能监控](production-operations.md#四机性能监控) 记录六列巡检表取数、日切、实际挂载、异常接续、历史恢复播报和群回执核对。
+- 历史补传运维需要记录提交前 FTP 日期维护回执、原波到实际实体的调拨证明，以及调拨首波的生产验收。
+- 历史补传目录验收记录路由、实际文件证据和分段耗时。比较额外 SFTP 回读与本地读盘时，按同机同批量记录原时长、样本数和恢复等待范围。
+- 历史补传建批评估区分中心节点、实际准备机和目标组，分别登记首轮原料准入、准备机保护等待及可迁移范围的快照口径。 [单父批与各组消费的只读复核](evidence/20261130-history-redelivery-plan/四机续跑调度与清理核验.md#单父批与各组消费的只读复核)
+- 单父批切换证据对齐审阅 SHA、旧流程最终回执、新父单控制清单及各组独立验收。实时巡检按当前业务日期和实际组显示已受理、已独验与可用空间。 [切换与实测](evidence/20261130-history-redelivery-plan/四机续跑调度与清理核验.md#单父批四组投产)
+- 同文档记录单机续交的本地只读波次回放、工作卷与 FTP 分盘取证、真实回验分段计时及 02:00 至 10:00 下载保护边界。
 - 重建 API 后须重载 monitor-web 的 Nginx 并复核 `/monitor` 与限定 GET，避免保留旧容器 IP 导致 502。
 - 同文档的全量续跑章节：生产预检后按最多 100 包的轮次消费全部剩余包，每轮独立外部验收后按文件白名单回收可重建本地副本，保留最终交付和事实证据。
 - 2026-11-25 已授权低磁盘优先保障当日交付；显式 PROD_EVICT_VERIFIED_SOURCE_CACHE=true 可回收本次已验收、无未完成任务引用的源缓存，忽略旧批次未消费规划引用，删除前复查并逐文件留证。
@@ -23,13 +29,27 @@
 - `evidence/20261128-wecom-delivery-layout-production-test.json`：11 月 26 日至 27 日新版通知的单次生产排版试发、原回执复核及真实企业微信确认。
 - `evidence/20261128-wecom-delivery-layout-release.json`：正式群标题、jun-2 发布镜像、监控入口和既有区间的线上去重验证。
 - `evidence/20261128-wecom-delivery-progress-0200-receipt.json`：按 11 月 29 日 02:00 的生产快照播报 11 月 28 日交付进度，记录已核验成品、分实体容量和企业微信确认。
+- `evidence/20261129-wecom-delivery-progress-0200-receipt.json`：按 11 月 30 日 02:00 的生产快照播报 11 月 29 日交付进度，记录流水线已回验成品、各实体容量和企业微信确认。
+- `evidence/20261130-wecom-delivery-0200-receipt.json`：12 月 1 日 02:00 播报 11 月 30 日业务日，核对更换后的成品、分实体容量和企业微信确认。
+- `evidence/20261201-wecom-delivery-progress-0200-receipt.json` 记录 12 月 2 日 02:00 的 12 月 1 日业务日流水线回验快照、分实体容量和企业微信确认。
 - `evidence/20261128-delivery-notification-query-timing.json`：11 月 27 日汇总的只读耗时复测，记录 SSH、V31 回环路由、原核对查询和单条汇总 SQL 的计时口径。
 - `evidence/20261128-ingest-sample-retention-v33.json`：jun-2 的 V32、V33 生产发布、备份校验、首轮过期归并与采样对账，以及回环看板和通知路由的验证结果。
 - `evidence/20261125-three-host-isolated-smoke/`：2026-11-28 在 jun、jun-2、jun-1 各试交付两包，业务日期 2026-11-25。复验逐账户按日期从 1 计数，保留两次提交的独立 FTP GET 成品、账户内文件名与跨机数据去重回执、候选代码和生产只读指纹。另保留 V31 同批次三 FTP 并发领取与归属拒绝测试。隔离验证不作为生产发布验收。
 - `evidence/20261128-ftp-policy-v31-smoke-xiem/`：三机上线与生产实测，批次 241 的六包、三个交付单、FTP 前后对账、真实读回及三份波次决策。
 - `evidence/20261128-jayden-ge5-three-host/` 保存 Jayden GE5 生产来源清单、三实体真实预检、两日交付分批与验收，以及受控 FTP 历史目录维护回执。
 - `evidence/20261129-jayden-ge5-channel-recovery/` 保存渠道回捞来源清单、配额预检、两日交付和三台本地 FTP 回验副本核对与回收审计。历史副本的处置逐文件核对已完成交付、外部验收日志、size/SHA 和实际 FTP 成品。
+- `evidence/20261203-jayden-split/` 保存大前缀拆批的只读盘点、中心受理与实际准备机的核对、三机正式提交及逐包外验回执。
+- 普通新 OSS 来源流式建批的清单字段、实际条件 GET、旧单差集和逐组验收见 [生产运维](production-operations.md#普通新来源流式建批)。
+- 12 月 3 日 Jayden 作业向发起人原 Codex 会话定时发送进度及最终验收结果，确认口径见 [播报证据](evidence/20261203-jayden-split/verification.md#自动完成播报)。
 - `evidence/20261129-jun-1-migration-pause.md` 记录 jun-1 迁移目标停服与退役、仅目标机删除数据的授权范围，以及现役节点和中心 API 的核验结果。
+- `evidence/20261130-delivery-endpoint-migration.md` 记录三组服务迁移的端口探测、中心 FTP 写入端点、旧机成品抽查、本地门禁和新端验收状态。
+- `evidence/20261130-history-redelivery-plan/` 保存新中心的历史 SFTP 缺件盘点、原作业开始时间、逐单和逐包身份、成品和原提单 OSS 对账、四机测速、分日容量、V34 四机发布、8 包真实重跑、FTP 私网修复及独立 OSS、FTP、业务 SFTP 回执。四机续跑记录另含旧缓存回收审计和按实盘、包额、保护窗口核算的 2 TB 日容量。
+- `evidence/20261201-1130-provider-code-rebuild/` 保存四实体更名、原料精确清单、11 月 30 日目录更换与逐包内容及业务 SFTP 验收。
+- `evidence/20261130-june-3-label-correction.md` 记录第四台平台实体和目录更正、FTP/SFTP 真实回读与四机监控游标核对。
+- `evidence/20261130-migrated-index-copy-removal.json` 记录两台交付机迁移后旧索引副本的逐文件清理、盘余实测及服务复核。
+- `evidence/20261130-new-center-cutover.md` 记录旧中心停写、最终 PG/MySQL 冷备、新机恢复对账及新拓扑运行核验。
+- `evidence/20261130-oss-bucket-switch.md` 记录新桶下载和上传实测、不可变 Pipeline 发布、受控默认来源以及历史成品在新桶的逐包对账。
+- `evidence/20261130-sftp-pull-investigation.md` 记录业务方拉取中断的旧端认证时间线、历史目录与交付对账、最新脱敏格式和旧服务停用状态。
 - 同批次第 19 单中断后 repair staging 清理竞争的修复证据保留在同目录；ProcessSupport 中断回收子进程、repair 任务目录排他锁及真实重试验收均须分别记录，不能仅凭恢复 API 接受判通过。
 - 同目录的 `audit-ftp-directory-uniqueness.py` 只读完整扫描 FTP 当日成品快照，跨包核对请求目录及 requestId 唯一性；排除在途 `.partial`，明确列出快照后新增文件，不能将快照通过当成未来全日通过。
 - `evidence/INGEST-MONITOR-20261122/`：jun-2 渠道来源 LIST、趋势、微信发送确认及静默停止的真实观察证据。
@@ -40,6 +60,7 @@
 - `schemas/ingest-monitor-card.schema.json`：当前原生卡片及只读历史 payload 的严格白名单 Schema，历史文本仅保存而不发送。
 - `ingest-channel-monitor.md`：两表监控、桶下一级目录渠道、24 小时采样保留、微信群播报、配置和无外部 IO 验证。
 - `deploy.md`：生产 Compose、V25 至 V33 迁移边界、三机统一发布包、逐台滚动切换及验收回退。
+- [服务器信息/迁移信息.md](服务器信息/迁移信息.md)：现役四台的新旧地址、实体和执行组、SFTP 路径及切换验收入口。后续主机、实体、路径或切换状态有变时同步登记，凭据存于受控位置。
 - `服务器信息/服务器1.md`：主服务器 V25 阶段和 2026-11-20 资源核验的历史记录。当前部署以 `deploy.md` 和 `jun-2-capacity.md` 为准。
 - `服务器信息/服务器1主机部署.md`：给 AI 按变量替换后顺序执行的主机部署手册；已有 FTP 设置 `COMPOSE_PROFILES=` 复用老服务，仅在无老 FTP 时设置 `embedded-ftp` 启用内置 ftp-june。
 - `服务器信息/任务机扩展部署.md`：给 AI 执行的变量化任务机/实体扩展手册，包含 PostgreSQL advisory 全局扩展锁、PowerJob 隧道、独立 Worker、复用已有 FTP 或扩展机自带 FTP/SFTP 两种模式、Pipeline 映射、分阶段验收和回退；FTP 账户与密码按实际服务端配置同步，不能写入文档。
@@ -85,7 +106,7 @@ response-dual 的重复准备事故与处置保存在 duplicate-preparer-inciden
 
 批次 46 的两台一次性 FTP 清理已在 07:00 后执行成功，定时器已退役。 [运维记录](production-operations.md#两组主机协作) · [执行回执](evidence/20261125-response-dual/ftp-seven-executed.json)
 
-Alibaba 波次规划按日期目录与数据库已预留包名去重计算日额度。北京时间 02:00 前与 07:00 起，生产提交前按本次业务日自动处理更早的合法直属日期目录，核对在途及账户锁，02:00–07:00 跳过清理。交付节点只处理当前包。
+Alibaba 波次规划按日期目录与数据库已预留包名去重计算日额度。北京时间 10:00 起，生产提交前按本次业务日自动处理更早的合法直属日期目录，核对在途及账户锁。02:00–10:00 保护已有文件，交付节点只处理当前包。
 
 FTP 业务日目录累计、6,000 包上限及当前实现差异见 [运维手册](production-operations.md#ftp-交付日期目录累计与配额)。保留顺序装箱，生产回验分别记录 canonical 包名与实际 FTP 名。
 

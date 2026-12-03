@@ -3,6 +3,7 @@ x-worker-common: &worker-common
     context: ..
     dockerfile: deploy/Dockerfile.worker
   image: ${ARCHIVE_WORKER_IMAGE:-archive-delivery-worker:production}
+  restart: unless-stopped
   depends_on:
     postgres:
       condition: service_healthy
@@ -35,6 +36,7 @@ x-worker-common: &worker-common
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: archive_delivery
       POSTGRES_USER: ${ARCHIVE_DB_USER:?ARCHIVE_DB_USER is required}
@@ -49,6 +51,7 @@ services:
 
   mysql:
     image: mysql:8.0.36
+    restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${POWERJOB_MYSQL_ROOT_PASSWORD:?POWERJOB_MYSQL_ROOT_PASSWORD is required}
       MYSQL_DATABASE: powerjob
@@ -63,6 +66,7 @@ services:
 
   powerjob-server:
     image: powerjob/powerjob-server:v5.1.7
+    restart: unless-stopped
     environment:
       JVMOPTIONS: ${POWERJOB_JVMOPTIONS:-}
       PARAMS: >-
@@ -80,6 +84,7 @@ services:
       - "${POWERJOB_PROTOCOL_BIND_ADDRESS:-127.0.0.1}:10010:10010"
 
   archive-server:
+    restart: unless-stopped
     build:
       context: ..
       dockerfile: deploy/Dockerfile.server
@@ -200,6 +205,7 @@ services:
       JAVA_TOOL_OPTIONS: "${ARCHIVE_WORKER_JAVA_OPTIONS:--Xms128m -Xmx512m} ${ARCHIVE_WORKER_8_NETWORK_OPTIONS:-}"
 
   ftp-june:
+    restart: unless-stopped
     profiles: ["embedded-ftp"]
     build:
       context: ..

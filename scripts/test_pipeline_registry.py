@@ -31,8 +31,10 @@ class PipelineRegistryTest(unittest.TestCase):
         batch = pipeline_registry.select("archive-batch-jun", self.root)
         self.assertEqual(batch["definition"]["config"]["assignment"]["maxPackageBytes"], 104857600)
         self.assertEqual(batch["definition"]["config"]["assignment"]["entityWorkers"][0]["workers"][0]["maxPackagesPerRound"], 100)
-        extension = next(item for item in batch["definition"]["config"]["assignment"]["entityWorkers"]
-                         if item["entityCode"] == "jun")
+        mappings = batch["definition"]["config"]["assignment"]["entityWorkers"]
+        self.assertEqual({item["entityCode"]: item["workers"][0]["workerGroup"] for item in mappings},
+                         {"june": "group2", "june-1": "group3", "june-2": "group1", "june-3": "group4"})
+        extension = next(item for item in mappings if item["entityCode"] == "june")
         self.assertEqual(extension["vendorCode"], "alibaba")
         self.assertEqual(extension["workers"], [{"workerGroup": "group2", "maxPackagesPerRound": 6000}])
 

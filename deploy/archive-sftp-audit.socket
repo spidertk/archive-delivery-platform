@@ -1,0 +1,13 @@
+[Unit]
+Description=Syslog socket for the read-only archive SFTP chroot
+Before=maas-sftp.service
+
+[Socket]
+ListenDatagram=/srv/maas-sftp/dev/log
+PassCredentials=yes
+DirectoryMode=0755
+SocketMode=0666
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -34,6 +34,8 @@ BATCH_CREATE 在同参数下幂等；BATCH_SUBMIT 每次创建独立提交并领
 4. Pipeline 已发布不可改；archive-batch 保存包大小与实体机器容量，archive-delivery 不重复保存这些配置。
 5. 修改 API 同步前端、脚本、测试、设计和 AGENTS，不保留旧适配。
 
+V34 的任务 `qualification` 按本批计划首来源的修复事实计算。新批次复用旧 SHA 时，在本批修复成功前显示 `PENDING`；迁移前计划没有来源定位快照时可读取既有资格。任务 API 字段和取值保持一致。
+
 ## 渠道监控
 
 service/ingestmonitor 集中负责分页扫描、差异、一级渠道聚合、30 分钟进数和小时汇总、原生卡片及只读看板投影。V29 仅 record/notification 两表；record 的 OBJECT 与 SAMPLE 行由形状约束和部分索引隔离。状态复用 ingest_source，所有趋势/游标查询显式限定 SAMPLE，快照更新显式限定 OBJECT。

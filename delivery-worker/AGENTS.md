@@ -33,7 +33,15 @@ skipped、fake、PowerJob 绿色实例和数据库直写均不算交付通过。
 
 生产预检按当前 Markdown 黄金用例的 vendorCode/entityCode 精确选择已启用实体，逐一确认节点凭据并实际连接 FTP；其他实体复用相同账户名不得扩大预检范围或导致目标计数误报。
 
+精确来源 `*.archive-sources.json` 的预检与容量盘点复用批次清单解析，并通过真实 OSS HEAD 校验每条 ETag 和大小；独立 SOURCE_GET 仍读取实际原对象并校验完整 SHA。
+
 独立 SOURCE_GET 完整流式读取对象并计算 size/SHA，FTP --verify-only 同样流式回验；降低验收落盘 IO，不降低真实字节校验。经授权的全量生产入口可在独立验收完成后回收白名单本地副本，节点本身不扩大清理范围，manifest 和最终交付文件始终保留。
+
+V34 起独立交付验收从实际绑定的 delivery Pipeline 读取下载凭据，并把每个 SOURCE_GET 与同批规划的 locator、大小、SHA 和资格核对。历史规划行沿用首次归档的来源事实。
+
+`ARCHIVE_VERIFY_SOURCE_CONTENT=true` 时，独立验收用真实 SOURCE_GET 的原料和与实际 FTP 回读同 SHA 的新成品执行逐请求内容审计。历史纠错验收必须检查正确实体、请求目录/ID、源时间和正文，完整回读 V34 固化的原料，不借用旧成品。
+
+`ProductionHistoryVerification` 提供不启动 Maven 的同一验收入口。从当前编译的测试类和辅助脚本组装独立验收包，与生产 Worker 应用 JAR 同类路径加载。历史恢复使用此方式逐波回读实际来源、目标和 FTP 字节并核对逐请求内容，启动后的真实验收标记由执行机受限路由转发。
 
 生产入口的独立验收容器使用上限 2 GiB 的 `/tmp` tmpfs，容纳八路各不超过 100 MiB 的目标 OSS 临时副本，降低根盘 IO；TARGET_GET 仍真实完整下载、核对 size/SHA，再由 FTP 只读独立回验。Worker 节点工作目录和成品位置不变，性能提升以本次完整验收耗时实测为准。
 

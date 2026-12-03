@@ -13,6 +13,7 @@
 5. 阶段由后端 Pipeline 驱动；retry 携带 expectedFence，EXPIRED 不提供恢复按钮。
 6. 请求失败保留上次成功数据并显示错误；不展示 Secret 或完整 definition。
 7. 批次创建使用独立 BatchCreateForm，避免 DashboardView 承担全部逻辑。
+8. 新交付目标编码为 `june`、`june-1`、`june-2`、`june-3`。历史任务展示其固化的编码。
 
 ## 渠道监控
 

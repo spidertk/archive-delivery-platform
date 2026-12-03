@@ -18,14 +18,14 @@ spec.loader.exec_module(maintenance)
 
 class FtpMaintenanceTest(unittest.TestCase):
     def test_policy_keeps_previous_date_until_protection_ends(self):
-        """The first November 30 submission after 07:00 may retire November 29."""
+        """The first November 30 submission at or after 10:00 may retire November 29."""
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ('2026-11-28', '2026-11-29', '2026-11-30', 'manual'):
                 (root / name).mkdir()
             with patch.object(maintenance, 'datetime') as clock:
-                for time, expected in (('02:00:00', []), ('06:59:59', []),
-                                       ('07:00:00', ['2026-11-28', '2026-11-29'])):
+                for time, expected in (('02:00:00', []), ('07:00:00', []), ('09:59:59', []),
+                                       ('10:00:00', ['2026-11-28', '2026-11-29'])):
                     clock.now.return_value = datetime.fromisoformat(f'2026-11-30T{time}+08:00')
                     self.assertEqual(expected, maintenance.candidate_dates(root, '2026-11-30')['candidateDates'])
 

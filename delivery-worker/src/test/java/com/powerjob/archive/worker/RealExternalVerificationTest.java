@@ -8,6 +8,7 @@ import com.powerjob.archive.core.pipeline.OssNodeConfig;
 import com.powerjob.archive.core.pipeline.PipelineDefinition;
 import com.powerjob.archive.core.pipeline.PipelineNodeConfig;
 import com.powerjob.archive.core.pipeline.PipelineRepository;
+import com.powerjob.archive.core.service.ArchiveSourceManifest;
 import com.powerjob.archive.core.service.BatchPlanningService;
 import com.powerjob.archive.core.service.FileTransferService;
 import com.powerjob.archive.core.service.OssClientFactory;
@@ -17,11 +18,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 
+import java.io.PrintWriter;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -47,26 +50,14 @@ class RealExternalVerificationTest {
         OssNodeConfig source = config(batchPipeline, "oss.download", true);
         URI sourceUri = URI.create(required("ARCHIVE_VERIFY_SOURCE_URI"));
         OSS client = clients.create(source);
-        long count = 0;
-        long bytes = 0;
+        SourceInventory inventory;
         try {
-            String continuation = null;
-            do {
-                var page = client.listObjectsV2(new ListObjectsV2Request(sourceUri.getHost())
-                        .withPrefix(sourceUri.getPath().replaceFirst("^/", "")).withMaxKeys(1000).withContinuationToken(continuation));
-                for (var object : page.getObjectSummaries()) {
-                    if (!object.getKey().endsWith(".tar.gz") || object.getSize() <= 0
-                            || object.getSize() > limits.maxPackageBytes()) continue;
-                    count++;
-                    bytes += object.getSize();
-                }
-                continuation = page.getNextContinuationToken();
-            } while (continuation != null && !continuation.isBlank());
+            inventory = sourceInventory(client, sourceUri, limits.maxPackageBytes(), null);
         } finally {
             client.shutdown();
         }
-        assertTrue(count > 0 && bytes > 0, "Real OSS source inventory is empty");
-        System.out.println("REAL SOURCE CANDIDATES count=" + count + " bytes=" + bytes
+        assertTrue(inventory.count() > 0 && inventory.fitBytes() > 0, "Real OSS source inventory is empty");
+        System.out.println("REAL SOURCE CANDIDATES count=" + inventory.count() + " bytes=" + inventory.fitBytes()
                 + " maxPackageBytes=" + limits.maxPackageBytes());
         OssNodeConfig target = config(deliveryPipeline, "oss.upload", false);
         OSS targetClient = clients.create(target);
@@ -102,26 +93,51 @@ class RealExternalVerificationTest {
         OssNodeConfig source = config(pipeline, "oss.download", true);
         URI sourceUri = URI.create(required("ARCHIVE_VERIFY_SOURCE_URI"));
         OSS client = clients.create(source);
-        long count = 0;
-        long bytes = 0;
-        try (var output = new java.io.PrintWriter(Files.newBufferedWriter(Path.of(required("ARCHIVE_VERIFY_INVENTORY_PATH"))))) {
-            String continuation = null;
-            do {
-                var page = client.listObjectsV2(new ListObjectsV2Request(sourceUri.getHost())
-                        .withPrefix(sourceUri.getPath().replaceFirst("^/", "")).withMaxKeys(1000).withContinuationToken(continuation));
-                for (var object : page.getObjectSummaries()) {
-                    if (!object.getKey().endsWith(".tar.gz") || object.getSize() <= 0) continue;
-                    output.println(object.getSize() + "\t" + object.getKey());
-                    count++;
-                    if (object.getSize() <= limits.maxPackageBytes()) bytes += object.getSize();
-                }
-                continuation = page.getNextContinuationToken();
-            } while (continuation != null && !continuation.isBlank());
+        SourceInventory inventory;
+        try (var output = new PrintWriter(Files.newBufferedWriter(Path.of(required("ARCHIVE_VERIFY_INVENTORY_PATH"))))) {
+            inventory = sourceInventory(client, sourceUri, limits.maxPackageBytes(), output);
+            assertFalse(output.checkError(), "Unable to write real OSS source inventory");
         } finally {
             client.shutdown();
         }
-        System.out.println("REAL SOURCE INVENTORY count=" + count + " fitBytes=" + bytes);
+        System.out.println("REAL SOURCE INVENTORY count=" + inventory.count() + " fitBytes=" + inventory.fitBytes());
     }
+
+    private SourceInventory sourceInventory(OSS client, URI uri, long max, PrintWriter output) throws Exception {
+        // 精确清单在准备前逐对象真实 HEAD 验证版本与字节，独立交付回验仍按原对象执行全量 SOURCE_GET。
+        String key = uri.getPath().replaceFirst("^/", "");
+        long count = 0;
+        long bytes = 0;
+        if (ArchiveSourceManifest.identifies(key)) {
+            try (var manifest = client.getObject(uri.getHost(), key)) {
+                for (var source : ArchiveSourceManifest.read(mapper, manifest.getObjectContent(), max)) {
+                    var metadata = client.getObjectMetadata(uri.getHost(), source.key());
+                    assertEquals(source.size(), metadata.getContentLength(), "OSS source manifest size mismatch");
+                    assertNotNull(metadata.getETag(), "OSS source manifest ETag is missing");
+                    assertEquals(source.etag(), metadata.getETag().replace("\"", ""), "OSS source manifest ETag mismatch");
+                    if (output != null) output.println(source.size() + "\t" + source.key());
+                    count++;
+                    bytes += source.size();
+                }
+            }
+            return new SourceInventory(count, bytes);
+        }
+        String continuation = null;
+        do {
+            var page = client.listObjectsV2(new ListObjectsV2Request(uri.getHost())
+                    .withPrefix(key).withMaxKeys(1000).withContinuationToken(continuation));
+            for (var object : page.getObjectSummaries()) {
+                if (!object.getKey().endsWith(".tar.gz") || object.getSize() <= 0) continue;
+                if (output != null) output.println(object.getSize() + "\t" + object.getKey());
+                if (output != null || object.getSize() <= max) count++;
+                if (object.getSize() <= max) bytes += object.getSize();
+            }
+            continuation = page.getNextContinuationToken();
+        } while (continuation != null && !continuation.isBlank());
+        return new SourceInventory(count, bytes);
+    }
+
+    private record SourceInventory(long count, long fitBytes) {}
 
     @Test void verifyRealDelivery() throws Exception {
         assumeTrue("true".equals(System.getenv("ARCHIVE_REAL_E2E")), "Explicit real OSS/FTP verification only");
@@ -134,8 +150,7 @@ class RealExternalVerificationTest {
         JsonNode extension = mapper.readTree(submit.get("batch_extension").toString());
         long maxBytes = extension.required("maxPackageBytes").asLong();
         PipelineDefinition deliveryPipeline = pipelineForDelivery(jdbc, deliveryId);
-        PipelineDefinition batchPipeline = publishedPipeline(jdbc, "archive-batch");
-        OssNodeConfig sourceConfig = config(batchPipeline, "oss.download", true);
+        OssNodeConfig sourceConfig = config(deliveryPipeline, "oss.download", true);
         OssNodeConfig targetConfig = config(deliveryPipeline, "oss.upload", false);
         var ftpConfig = configs.ftp(deliveryPipeline.nodes().stream().filter(node -> node.type().equals("ftp.download-verify")).findFirst().orElseThrow());
         List<Map<String, Object>> tasks = jdbc.queryForList("SELECT t.task_id,t.delivery_entity_id,t.entity_code,t.delivery_date,t.new_file_name,t.ftp_file_name," +
@@ -146,6 +161,7 @@ class RealExternalVerificationTest {
         assertEquals(tasks.size(), tasks.stream().map(task -> task.get("new_file_name").toString()).distinct().count());
         var totalSources = new java.util.concurrent.atomic.AtomicInteger();
         var assignedUris = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+        boolean strictContent = "true".equals(System.getenv("ARCHIVE_VERIFY_SOURCE_CONTENT"));
         // 记录并行任务的实际 GET 时长之和，和整次验收墙钟分开。日志仅含数值，保留原有验收断言。
         LongAdder sourceGet = new LongAdder(), targetGet = new LongAdder(), ftpGet = new LongAdder();
         tasks.parallelStream().forEach(task -> {
@@ -162,14 +178,20 @@ class RealExternalVerificationTest {
                         Integer.class, deliveryId, newFileName);
                 assertEquals(sourceCount, artifacts.size());
                 totalSources.addAndGet(sourceCount);
+                var sourceFacts = new HashMap<Long, Map<String, Object>>();
                 for (JsonNode pair : artifacts) {
                     assertEquals(2, pair.size());
                     long dataId = pair.required("dataId").asLong();
-                    Map<String, Object> sourceFact = jdbc.queryForMap("SELECT original_file_name,size_bytes,sha256,request_namespace," +
-                            "unique_key,artifact::text AS artifact,created_at,updated_at FROM source_data WHERE data_id=?", dataId);
+                    // 新批次按自身计划定位与资格回验，迁移前的关系继续使用原始来源事实。
+                    Map<String, Object> sourceFact = jdbc.queryForMap("SELECT sd.size_bytes,sd.sha256,sd.unique_key,sd.artifact::text AS artifact," +
+                            "COALESCE(b.qualified_request_namespace,CASE WHEN b.source_locator IS NULL THEN sd.request_namespace END) AS request_namespace," +
+                            "COALESCE(b.source_locator,sd.original_locator)->>'sourceUri' AS source_uri " +
+                            "FROM delivery_batch b JOIN source_data sd USING(data_id) " +
+                            "WHERE b.delivery_id=? AND b.new_file_name=? AND b.data_id=?", deliveryId, newFileName, dataId);
                     assertEquals(deliveryBatch, sourceFact.get("request_namespace"));
                     assertEquals(pair.required("sourceArtifact"), mapper.readTree(sourceFact.get("artifact").toString()));
                     assertEquals(sourceFact.get("sha256"), sourceFact.get("unique_key"));
+                    assertNull(sourceFacts.put(dataId, sourceFact), "Duplicate source dataId in task artifacts");
                 }
                 JsonNode repairOutput = output(jdbc, sourceTaskId, "python.repair");
                 long expectedSize = repairOutput.required("sizeBytes").asLong();
@@ -180,12 +202,21 @@ class RealExternalVerificationTest {
                 JsonNode sourceOutput = output(jdbc, sourceTaskId, "oss.download");
                 assertEquals(sourceCount, sourceOutput.required("sources").size());
                 long sourceBytes = 0;
+                List<Path> sourceCopies = new java.util.ArrayList<>();
                 for (JsonNode source : sourceOutput.required("sources")) {
                     sourceBytes += source.required("sizeBytes").asLong();
                     URI sourceUri = URI.create(source.required("uri").asText());
+                    Map<String, Object> sourceFact = sourceFacts.remove(source.required("dataId").asLong());
+                    assertNotNull(sourceFact, "Downloaded source must belong to this task");
+                    assertEquals(sourceFact.get("source_uri"), sourceUri.toString());
+                    assertEquals(sourceFact.get("sha256"), source.required("sha256").asText());
+                    assertEquals(((Number) sourceFact.get("size_bytes")).longValue(), source.required("sizeBytes").asLong());
                     assertTrue(assignedUris.add(sourceUri.toString()), "Source OSS URI delivered twice: " + sourceUri);
                     long sourceStarted = System.nanoTime();
-                    verifySourceBytes(sourceConfig, sourceUri, source.required("sizeBytes").asLong(), source.required("sha256").asText());
+                    Path copy = strictContent ? Files.createTempFile(temp, "raw-" + taskId + "-", ".tar.gz") : null;
+                    verifySourceBytes(sourceConfig, sourceUri, source.required("sizeBytes").asLong(),
+                            source.required("sha256").asText(), copy);
+                    if (copy != null) sourceCopies.add(copy);
                     sourceGet.add(System.nanoTime() - sourceStarted);
                 }
                 assertTrue(sourceBytes > 0 && sourceBytes <= maxBytes);
@@ -220,6 +251,10 @@ class RealExternalVerificationTest {
                         remotePath, targetFile, independentDownload, expectedSize, expectedSha);
                 ftpGet.add(System.nanoTime() - ftpStarted);
                 assertFalse(Files.exists(independentDownload.resolveSibling(ftpFileName + ".partial")));
+                if (strictContent) {
+                    verifyArchiveContent(taskId, task.get("entity_code").toString(), repairOutput.required("requestCount").asInt(),
+                            expectedSha, sourceCopies, targetFile);
+                }
                 Files.deleteIfExists(targetFile);
                 Files.deleteIfExists(independentDownload);
                 System.out.println("REAL VERIFIED deliveryId=" + deliveryId + " taskId=" + taskId + " sources=" + sourceCount
@@ -255,21 +290,54 @@ class RealExternalVerificationTest {
         return mapper.readTree(Files.readString(root.resolve("deploy/golden-case.json"))).required("targets");
     }
 
-    private void verifySourceBytes(OssNodeConfig config, URI uri, long expectedSize, String expectedSha) throws Exception {
-        // 独立 SOURCE_GET 仍完整读取真实对象并核对 size/SHA，避免 300 GB 来源再次落盘挤占交付 IO。
+    private void verifySourceBytes(OssNodeConfig config, URI uri, long expectedSize, String expectedSha, Path copy) throws Exception {
+        // 独立验收始终全量 GET。内容审计从同一次 GET 保留原始压缩包，临时文件只在当前任务验收中使用。
         OSS client = clients.create(config);
-        try (var input = client.getObject(uri.getHost(), uri.getPath().replaceFirst("^/", "")).getObjectContent()) {
+        try (var input = client.getObject(uri.getHost(), uri.getPath().replaceFirst("^/", "")).getObjectContent();
+             var output = copy == null ? java.io.OutputStream.nullOutputStream() : Files.newOutputStream(copy)) {
             var digest = java.security.MessageDigest.getInstance("SHA-256");
             byte[] buffer = new byte[1024 * 1024];
             long size = 0;
             for (int read; (read = input.read(buffer)) != -1;) {
                 digest.update(buffer, 0, read);
+                output.write(buffer, 0, read);
                 size += read;
             }
             assertEquals(expectedSize, size, "Real source GET size mismatch");
             assertEquals(expectedSha, java.util.HexFormat.of().formatHex(digest.digest()), "Real source GET SHA mismatch");
         } finally {
             client.shutdown();
+        }
+    }
+
+    private void verifyArchiveContent(long taskId, String entity, int requestCount, String sha,
+                                      List<Path> sources, Path artifact) throws Exception {
+        // 独立 FTP_GET 已核对同一成品 SHA，审计据此解包产物并和实际 GET 的原料逐请求比对。
+        Path report = temp.resolve("content-" + taskId + ".json");
+        var command = new java.util.ArrayList<>(List.of("python3", "/workspace/scripts/verify_archive_content.py",
+                "--entity-code", entity, "--artifact", artifact.toString(), "--output", report.toString()));
+        for (Path source : sources) {
+            command.add("--source");
+            command.add(source.toString());
+        }
+        Process process = new ProcessBuilder(command).redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        try {
+            assertTrue(process.waitFor(3, TimeUnit.MINUTES), "Independent content audit timed out");
+            assertEquals(0, process.exitValue(), "Independent content audit failed");
+            JsonNode result = mapper.readTree(Files.readString(report));
+            assertEquals("PASSED", result.required("status").asText());
+            assertEquals(entity, result.required("entityCode").asText());
+            assertEquals(requestCount, result.required("requestCount").asInt());
+            assertEquals(sha, result.required("artifact").required("sha256").asText());
+            assertTrue(result.required("requestIdsPreserved").asBoolean());
+            assertTrue(result.required("nonMetadataContentPreserved").asBoolean());
+            System.out.printf("REAL CONTENT VERIFIED taskId=%d entityCode=%s requests=%d sha256=%s bodySha256=%s%n",
+                    taskId, entity, requestCount, sha, result.required("preservedContentSha256").asText());
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+            Files.deleteIfExists(report);
+            for (Path source : sources) Files.deleteIfExists(source);
         }
     }
 

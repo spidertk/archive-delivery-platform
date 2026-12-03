@@ -56,8 +56,8 @@ def main():
         "POWERJOB_ADMIN_INITIAL_PASSWORD": "powerjob_admin",
         "PROD_ENTITY_COUNT": "1",
         "PROD_ENTITY_1_VENDOR_CODE": "alibaba",
-        "PROD_ENTITY_1_ENTITY_CODE": "jun",
-        "PROD_ENTITY_1_NAME": '"生产交付实体 jun"',
+        "PROD_ENTITY_1_ENTITY_CODE": "june-2",
+        "PROD_ENTITY_1_NAME": '"生产交付实体 june-2"',
         "PROD_ENTITY_1_ACCOUNT": "june",
         "PROD_ENTITY_1_HOST": "ftp-june",
         "ENTITY_1_WORKER_GROUP": "group1",
@@ -65,7 +65,7 @@ def main():
         "PROD_FTP_ENTITY_1_ROOT_PATH": "/",
         "PROD_JUNE_HOST_ROOT": "/srv/maas-sftp/maasData/archive/june",
         "PROD_TARGET_COUNT": "1",
-        "PROD_OSS_URI": "oss://sg-storage-20261013-6vmlk/internal/gpt-jayden-raw-20261113-v1/daily-accepted-20261113-v2/products/",
+        "PROD_OSS_URI": "oss://sg-storage-20261013-6vmlk-01/internal/gpt-jayden-raw-20261113-v1/daily-accepted-20261113-v2/products/",
         "PROD_PIPELINE_OBSERVATION_SECONDS": "21600",
     }
     for key, value in defaults.items():

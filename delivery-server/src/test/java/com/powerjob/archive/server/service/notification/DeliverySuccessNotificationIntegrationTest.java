@@ -227,7 +227,7 @@ class DeliverySuccessNotificationIntegrationTest {
         String code = deliveries.find(batch).orElseThrow().deliveryBatch();
         int sequence = 0;
         for (var source : sourceFiles) {
-            packages.insertPlanned(batch, source, code, source.originalFileName(), name, ++sequence, entityId, entity, group);
+            packages.insertPlanned(batch, source, code, source.originalFileName(), name, ++sequence, entityId, entity, group, null);
         }
         deliveries.markDiscoveryCompleted(batch);
         long delivery = jdbc.queryForObject("""

@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 
 BEIJING = datetime.timezone(datetime.timedelta(hours=8), "Asia/Shanghai")
 DOWNLOAD_START = datetime.time(2)
-DOWNLOAD_END = datetime.time(7)
+DOWNLOAD_END = datetime.time(10)
 MAX_DAILY_FILES = 6000
 
 

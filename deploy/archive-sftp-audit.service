@@ -1,0 +1,21 @@
+[Unit]
+Description=Archive SFTP transfer audit
+Requires=archive-sftp-audit.socket
+After=archive-sftp-audit.socket
+
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=maas_delivery
+EnvironmentFile=/etc/archive-sftp-monitor/host.env
+ExecStart=/usr/bin/python3 -u /opt/archive-sftp-monitor/sftp-download-monitor.py audit --entity ${ARCHIVE_SFTP_ENTITY}
+StateDirectory=archive-sftp-audit
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=2
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX

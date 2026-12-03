@@ -136,7 +136,9 @@ public class DashboardQueryService {
                 "t.artifacts,t.current_node_id AS \"currentNodeId\"," +
                 "t.execution_status AS \"executionStatus\",t.fence,t.retry_count AS \"retryCount\"," +
                 "t.next_retry_at AS \"nextRetryAt\",t.last_error_code AS \"lastErrorCode\",t.completed_at AS \"completedAt\"," +
-                "sd.qualification,(SELECT jsonb_agg(b.data_id ORDER BY b.source_seq,b.batch_item_id) FROM delivery_batch b " +
+                "CASE WHEN primary_source.qualified_request_namespace IS NOT NULL THEN 'QUALIFIED' " +
+                "WHEN primary_source.source_locator IS NULL THEN sd.qualification ELSE 'PENDING' END AS qualification," +
+                "(SELECT jsonb_agg(b.data_id ORDER BY b.source_seq,b.batch_item_id) FROM delivery_batch b " +
                 "WHERE b.delivery_id=t.delivery_id AND b.new_file_name=t.new_file_name) AS \"sourceDataIds\",node.stage_code AS \"stageCode\",node.display_name AS \"displayName\" " +
                 "FROM delivery_task t JOIN delivery_entity e ON e.delivery_entity_id=t.delivery_entity_id " +
                 "LEFT JOIN delivery_batch primary_source ON primary_source.delivery_id=t.delivery_id " +

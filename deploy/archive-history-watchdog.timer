@@ -1,0 +1,10 @@
+[Unit]
+Description=Check archive history coordinator recovery every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:45
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

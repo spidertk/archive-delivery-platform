@@ -285,7 +285,7 @@ def cleanup_candidates_sql(delivery_id, batch_id, evict_verified_sources=False, 
       'taskCount',(SELECT count(*) FROM archive_delivery.delivery_task WHERE delivery_id={delivery_id} AND execution_status NOT IN('EXPIRED','CANCELLED')),
       'unfinished',(SELECT count(*) FROM archive_delivery.delivery_task WHERE delivery_id={delivery_id} AND execution_status NOT IN('SUCCEEDED','EXPIRED','CANCELLED')),
       'files',coalesce((SELECT json_agg(f) FROM (
-        SELECT DISTINCT 'source' AS kind,sd.original_locator->>'cachePath' AS path,sd.size_bytes AS size,sd.sha256
+        SELECT DISTINCT 'source' AS kind,COALESCE(b.source_locator,sd.original_locator)->>'cachePath' AS path,sd.size_bytes AS size,sd.sha256
         FROM archive_delivery.delivery_batch b JOIN archive_delivery.source_data sd ON sd.data_id=b.data_id
         WHERE b.batch_delivery_id={batch_id} AND b.delivery_id={delivery_id}
           AND {source_guard}

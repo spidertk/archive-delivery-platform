@@ -20,16 +20,30 @@ from ftp_retention import account_lock_path
 
 
 TARGETS = {
-    'jun': ('group2', 'june', 'deploy_archive_data'),
-    'jun-1': ('group3', 'june-1', 'archive_jun1_worker_archive_data'),
-    'jun-2': ('group1', 'june-2', 'archive_delivery_production_archive_data'),
+    'june': ('group2', 'june', 'deploy_archive_data'),
+    'june-1': ('group3', 'june-1', 'archive_jun1_worker_archive_data'),
+    'june-2': ('group1', 'june-2', 'archive_delivery_production_archive_data'),
+    'june-3': ('group4', 'june-3', 'archive_jun3_worker_archive_data'),
 }
 POLICY = ftp_planning_policy('alibaba')
 OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
+def account_sql(entity, group):
+    """固定实体和执行组只能读取该账户的锁身份和未完成任务总数。"""
+    if entity not in TARGETS or TARGETS[entity][0] != group:
+        raise ValueError('Unexpected maintenance account placement')
+    return f"""SELECT json_build_object('host',e.endpoint_locator->>'host',
+           'port',coalesce((e.endpoint_locator->>'port')::int,21),'username',e.account_name,
+           'rootPath',coalesce(e.endpoint_locator->>'rootPath','/'),'active',
+           (SELECT count(*) FROM archive_delivery.delivery_task t WHERE t.delivery_entity_id=e.delivery_entity_id
+            AND t.execution_status NOT IN ('SUCCEEDED','EXPIRED','CANCELLED')))
+         FROM archive_delivery.delivery_entity e WHERE e.vendor_code='alibaba' AND e.entity_code='{entity}'
+            AND e.worker_group='{group}' AND e.enabled"""
+
+
 def account_state(entity, group):
-    """只读核对同组实体、锁身份和未完成任务，连接凭据留在受控环境中。"""
+    """标准提交入口沿用受控环境连接 PG，专项 Worker 复用同一查询的实际运行网络。"""
     env = os.environ.copy()
     env.update(PGCONNECT_TIMEOUT='8', PGOPTIONS='-c default_transaction_read_only=on '
                '-c search_path=archive_delivery -c statement_timeout=15000')
@@ -42,13 +56,7 @@ def account_state(entity, group):
         for key in ('PGHOST', 'PGPORT', 'PGPASSWORD', 'PGCONNECT_TIMEOUT', 'PGOPTIONS'):
             cmd.extend(('-e', key))
         cmd.append('postgres:16-alpine')
-    sql = f"""SELECT json_build_object('host',e.endpoint_locator->>'host',
-           'port',coalesce((e.endpoint_locator->>'port')::int,21),'username',e.account_name,
-           'rootPath',coalesce(e.endpoint_locator->>'rootPath','/'),'active',
-           (SELECT count(*) FROM delivery_task t WHERE t.delivery_entity_id=e.delivery_entity_id
-            AND t.execution_status NOT IN ('SUCCEEDED','EXPIRED','CANCELLED')))
-         FROM delivery_entity e WHERE e.vendor_code='alibaba' AND e.entity_code='{entity}'
-            AND e.worker_group='{group}' AND e.enabled"""
+    sql = account_sql(entity, group)
     cmd.extend(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-Atq', '-U', env['ARCHIVE_DB_USER'],
                 '-d', 'archive_delivery', '-c', sql])
     result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=35)
@@ -113,7 +121,7 @@ def remove(root, targets, evidence):
     os.fsync(root)
 
 
-def maintain(entity, day, evidence):
+def maintain(entity, day, evidence, *, read_account=account_state):
     """在本地卷执行厂家日期策略，旧目录没有候选时不接触任务或 FTP 锁。"""
     if not date_name(day):
         raise ValueError('Invalid delivery date')
@@ -126,7 +134,9 @@ def maintain(entity, day, evidence):
         plan = candidate_dates(root, day)
         if not plan['candidateDates']:
             return {'entity': entity, 'status': 'PROTECTED' if plan['downloadProtected'] else 'NO_CANDIDATES'}
-        identity = account_state(entity, group)
+        identity = read_account(entity, group)
+        if not isinstance(identity, dict):
+            raise RuntimeError('Live FTP account state is missing')
         if identity['active']:
             return {'entity': entity, 'status': 'DEFERRED', 'activeTasks': identity['active']}
         if identity['rootPath'] != '/' or not identity['host'] or not identity['username']:
@@ -144,7 +154,7 @@ def maintain(entity, day, evidence):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return {'entity': entity, 'status': 'DEFERRED', 'reason': 'FTP account is busy'}
-            actual = account_state(entity, group)
+            actual = read_account(entity, group)
             if actual != identity:
                 return {'entity': entity, 'status': 'DEFERRED', 'reason': 'FTP account state changed'}
             dates = candidate_dates(root, day)['candidateDates']
