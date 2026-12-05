@@ -1,6 +1,10 @@
 # jun-2 20261125 批次交付运行记录
 
-本次执行位于 jun-2 线上 `8.222.228.188:/opt/archive-delivery-platform`。用户授权先交付两个包，独立验收通过后全量交付并检测、修复实际错误。全量仍在运行，不能标记全部交付通过。
+本次执行位于 jun-2 线上 `8.222.228.188:/opt/archive-delivery-platform`。北京时间 2026-11-25 13:40:47，全部 3,541 个交付包、6,819 个原始包已交付并通过独立 SOURCE_GET、TARGET_GET、FTP_GET、SIZE_SHA、NO_PARTIAL。37 次提交全部 DELIVERED，验收日志摘要全部匹配，自动续跑入口已正常结束。14:14:41 全量 FTP 包内目录/requestId 当日唯一性终检完成：284,004 个请求目录及 requestId 均全局唯一，重复目录、重复 requestId、包内重复成员、读取失败、快照后新增成品和 `.partial` 均为 0。
+
+交付完成事实见 `final-acceptance-summary.json`、`final-delivery-facts.json`、`final-external-verification-summary.json`、`ftp-day-expected-artifacts-final.json` 和 `full/batch-final-summary.json`。共 37 次提交为试跑 2 包、35 次各 100 包和最后 39 包，submission deliveryId=9～45；所有任务属于 jun-2/group1，交付日期均为 2026-11-25，无未完成或超限任务，没有追加规划包。最后单 deliveryId=45 的 39 个任务/96 个源包独立验收于 UTC 05:40:47.530774 通过，验收日志和收据位于 `full/external-45.log`、`full/verified-45.json`。终检完整读取 FTP 挂载目录的全部 3,541 个成品，文件集合及实际 size/SHA 与交付事实全部匹配，成品合计 289,696,617,070 字节。终检报告为 `ftp-directory-uniqueness-final.json`，SHA256 为 `c0f53e61e8d47421caafede5a1852d8b2019cef0ceba76e5266d91b7c999ec00`；扫描记录为 `ftp-directory-uniqueness-final.log`。本地已再次核对全部 37 份验收收据与日志 SHA 及终检报告 SHA。
+
+最终运行健康事实见 `final-health-facts.json`：本批次无活动任务，中断修复发布后新增失败为 0，PG 历史死锁累计仍为 9。`cache-reclamation-final-summary.json` 汇总逐文件审计：回收可重建源缓存 285,183,191,690 字节、FTP 回验副本 271,193,136,599 字节，共 9,628 个文件；最终磁盘可用 81,741,758,464 字节（约 76.1 GiB）。最终交付文件和事实证据均保留，资源采样已停止。
 
 来源为 `oss://sg-storage-20261013-6vmlk/internal/gpt-jayden-model-effort-products-20261124-v6/products/`，交付日期 `2026-11-25`，实体 `alibaba/jun-2`，Worker 组 `group1`。复用已规划的 `batchDeliveryId=8`、`deliveryBatch=20261125-fix`；6,819 个原始包合计 304,624,621,552 字节，规划 3,541 个交付包，原始包超限过滤数为 0。repair 追加包仍纳入后续消费。
 
@@ -23,7 +27,7 @@ Worker/API 已发布修复，八个 Worker 均使用镜像 `sha256:5c2d87a5e95eb
 
 完整本地门禁日志为 `local-validation-projection-fix.log`：Python 31 项、注册 4 项、Java 61 项中 58 通过且 3 项外部测试按本地模式 skipped、前端 3 项及构建、Shell/Compose 和新建/重复迁移通过。另有 16 项续跑与独立内容验收测试通过。新增并发回归使用八个真实 PG 事务、两个提交和多来源包验证处理、重试、完成投影。本地 skipped 不作为生产交付证据。
 
-运行快照 `runtime-after-projection-fix.json` 保留采样时间、实际 ID、版本与任务/包事实。后续线上日志为 `full-after-projection-fix.log`；每次独立验收日志、收据与任务事实保存在 `full/`，资源采样保存在 `resources-20261125.jsonl`。每次最多消费 100 包，DELIVERED 并独立验收通过后继续；本对话每 10 分钟巡检本次交付，直至完成或用户取消。
+运行快照 `runtime-after-projection-fix.json` 保留采样时间、实际 ID、版本与任务/包事实。后续线上日志为 `full-after-projection-fix.log`；每次独立验收日志、收据与任务事实保存在 `full/`，资源采样保存在 `resources-20261125.jsonl`。运行期间每次最多消费 100 包，DELIVERED 并独立验收通过后继续，并每 10 分钟自动巡检；本批次交付及终检现已全部完成。
 
 用户追加要求检查 FTP 包内目录是否当日全局唯一。北京时间 08:31:06 固化当日全部 202 个成品快照，08:34:45 完整扫描结束：16,399 个请求目录、16,399 个 requestId 均唯一，无跨包重复目录、重复 ID、包内重复文件成员或读取失败；结束时无快照后新增成品或 `.partial`。所有成品实际 size/SHA 均匹配成功交付节点事实。本次直接读取 FTP 容器实际绑定的宿主机日期目录，流式完整读取 gzip/TAR 拼接成员，不解包落盘、不改名、不修改交付状态。报告为 `ftp-directory-uniqueness-20261125-0831.json`，期望交付事实为 `ftp-day-expected-artifacts-20261125.json`，可复核脚本为 `audit-ftp-directory-uniqueness.py`。该通过只覆盖此快照，后续新包不能自动算作已检查。
 
@@ -46,13 +50,15 @@ Worker/API 已发布修复，八个 Worker 均使用镜像 `sha256:5c2d87a5e95eb
 ```bash
 cd /opt/archive-delivery-platform
 curl -fsS 'http://127.0.0.1:8080/api/v1/dashboard/summary?deliveryId=8'
-curl -fsS 'http://127.0.0.1:8080/api/v1/dashboard/summary?deliveryId=10'
+curl -fsS 'http://127.0.0.1:8080/api/v1/dashboard/summary?deliveryId=45'
+cat docs/evidence/20261125-fix/final-acceptance-summary.json
+sha256sum docs/evidence/20261125-fix/ftp-directory-uniqueness-final.json
 tail -40 docs/evidence/20261125-fix/full-after-cache-authorization.log
 docker compose -f deploy/docker-compose.production.yml --env-file deploy/.env ps
 df -h /
 ```
 
-仅在续跑器已退出且核对已有提交、验收收据和授权后，从原生产入口恢复，避免重复启动或重复 POST：
+以下为本次已完成运行使用的入口参数留档。本批次已全部消费并验收，不需要再次执行：
 
 ```bash
 PROD_USE_PUBLISHED_PIPELINES=true PROD_DELIVER_ALL=true PROD_EVICT_VERIFIED_SOURCE_CACHE=true PROD_BATCH_WAVE_SIZE=100 \
